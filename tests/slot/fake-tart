@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Stand-in for the tart CLI, enough to exercise runner-slot's control flow."""
+import os, signal, socket, sys, time
+S = os.environ["FAKE_STATE"]; scenario = os.environ.get("FAKE_SCENARIO", "job")
+def log(msg):
+    with open(os.path.join(S, "tart.log"), "a") as f: f.write(msg + "\n")
+cmd, args = sys.argv[1], sys.argv[2:]
+vmfile = lambda n: os.path.join(S, "vm-" + n.replace("/", "_").replace(":", "_"))
+pidfile = lambda n: vmfile(n) + ".pid"
+def running(n):
+    try:
+        os.kill(int(open(pidfile(n)).read()), 0); return True
+    except Exception: return False
+log("%s %s" % (cmd, " ".join(a if len(a) < 60 else a[:20] + "...(%d chars)" % len(a) for a in args)))
+if cmd == "clone":
+    src, dst = args[0], args[1]
+    if "/" not in src and not os.path.exists(vmfile(src)): sys.exit("source VM %s does not exist" % src)
+    if os.path.exists(vmfile(dst)): sys.exit("VM %s already exists" % dst)
+    open(vmfile(dst), "w").write(src)
+elif cmd == "get":
+    sys.exit(0 if os.path.exists(vmfile(args[0])) else 1)
+elif cmd == "set":
+    pass
+elif cmd == "rename":
+    if os.path.exists(vmfile(args[1])): sys.exit("target exists")
+    os.rename(vmfile(args[0]), vmfile(args[1]))
+elif cmd == "delete":
+    if running(args[0]): sys.exit("VM is running")
+    if not os.path.exists(vmfile(args[0])): sys.exit("no such VM")
+    os.remove(vmfile(args[0]))
+elif cmd == "stop":
+    if not running(args[0]): sys.exit("VM %s is not running" % args[0])
+    os.kill(int(open(pidfile(args[0])).read()), signal.SIGTERM)
+    for _ in range(50):
+        if not running(args[0]): break
+        time.sleep(0.1)
+elif cmd == "run" and "--help" in args:
+    print("OPTIONS: --no-graphics --net-fd <file descriptor> ...")
+elif cmd == "run":
+    name = args[-1]
+    netfd = [a for a in args if a.startswith("--net-fd=")]
+    if netfd:  # same validation Tart performs on the inherited descriptor
+        s = socket.socket(fileno=int(netfd[0].split("=")[1]))
+        assert s.family == socket.AF_UNIX and s.type == socket.SOCK_DGRAM, "not a unix datagram socket"
+        s.getpeername()
+        log("run: net fd ok, sndbuf=%d rcvbuf=%d" % (s.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF), s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)))
+    open(pidfile(name), "w").write(str(os.getpid())); open(vmfile(name) + ".boot", "w").write(str(time.time()))
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    while True: time.sleep(1)
+elif cmd == "ip":
+    print("192.168.127.2")
+elif cmd == "exec":
+    name, rest = args[0], args[1:]
+    if not running(name): sys.exit("VM is not running")
+    booted = time.time() - float(open(vmfile(name) + ".boot").read())
+    if scenario == "noboot" or booted < 1.0: sys.exit("guest agent not ready")
+    text = " ".join(rest)
+    if "run.sh --jitconfig" in text:
+        assert rest[-1] == "JITCONFIG-FOR-TEST", "jit config not passed as last argument"
+        print("√ Connected to GitHub", flush=True)
+        if scenario == "norun": print("An error occurred: bad config", flush=True); sys.exit(1)
+        print("2026-12-24 11:00:00Z: Listening for Jobs", flush=True)
+        if scenario == "idle": time.sleep(600)
+        time.sleep(1.5); print("2026-12-24 11:00:05Z: Running job: build", flush=True)
+        if scenario == "longjob": time.sleep(600)
+        time.sleep(1.5); print("2026-12-24 11:03:00Z: Job build completed with result: Succeeded", flush=True)
+    elif "exec /bin/bash" in text:
+        if scenario == "badbuild": sys.exit("curl: (6) Could not resolve host")
+        print("2.399.0")

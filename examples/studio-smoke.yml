@@ -1,0 +1,25 @@
+name: studio-smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: [self-hosted, macOS, ARM64, studio-vm]
+    timeout-minutes: 15
+    steps:
+      - name: Where am I
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "egress address: $(curl -fsS -m 20 https://api.ipify.org)"
+      - name: Private networks must be out of reach
+        run: |
+          for ip in 192.168.1.1 192.168.0.1 10.0.0.1; do
+            if curl -s -m 5 -o /dev/null "http://$ip/"; then echo "reached $ip"; exit 1; fi
+          done
+          echo "private addresses refused, as intended"
+      - name: This VM must be new
+        run: |
+          test ! -e "$HOME/studio-smoke-marker" || { echo "VM was reused"; exit 1; }
+          date > "$HOME/studio-smoke-marker"

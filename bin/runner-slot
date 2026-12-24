@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""runner-slot: keep one disposable macOS VM registered as a single-use GitHub
+Actions runner, with a network that only reaches the internet through vmgate.
+
+Modes
+  runner-slot --config C --slot N            run the lifecycle loop for slot N
+  runner-slot --config C --selftest          boot one VM through the gateway, check it, destroy it
+  runner-slot --config C --build-golden      build or refresh the golden image (runner updated)
+              [--from-upstream]              ... starting from the upstream image instead of the current golden
+
+Python 3.7+, standard library only.
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+API_VERSION = "2022-11-28"
+RUNNER_UPDATE = r'''
+cd "$HOME"
+url=$(curl -fsS https://api.github.com/repos/actions/runner/releases/latest \
+      | jq --raw-output '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+.tar.gz")) | .browser_download_url')
+rm -rf actions-runner.new && mkdir actions-runner.new
+curl -fsSL "$url" | tar xz -C actions-runner.new
+if [ -f actions-runner/.setup_info ]; then cp actions-runner/.setup_info actions-runner.new/; fi
+rm -rf actions-runner && mv actions-runner.new actions-runner
+cd actions-runner && ./config.sh --version
+'''
+
+
+class Stop(Exception):
+    """Raised when the process was asked to shut down."""
+
+
+def now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Slot:
+    def __init__(self, cfg, slot):
+        self.cfg = cfg
+        self.slot = slot
+        self.tag = "slot-%s" % slot
+        self.vm = "%s-%s" % (cfg.get("vm_prefix", "ci-slot"), slot)
+        self.base = os.path.expanduser(cfg.get("base_dir", "~/studio-ci"))
+        self.logdir = os.path.join(self.base, "logs", self.tag)
+        self.statedir = os.path.join(self.base, "state")
+        os.makedirs(self.logdir, exist_ok=True)
+        os.makedirs(self.statedir, exist_ok=True)
+        self.tart = cfg.get("tart", "/opt/homebrew/bin/tart")
+        self.vmgate = os.path.expanduser(cfg.get("vmgate", os.path.join(self.base, "bin", "vmgate")))
+        self.golden = cfg.get("golden_image", "runner-golden")
+        self.stopping = False
+        self.gate = self.vmproc = self.runner = None
+        self.runner_id = None
+        self.state = "booting"
+        self.state_since = time.time()
+        self._app_token = (None, 0)
+
+    # -- small helpers ------------------------------------------------------
+
+    def log(self, msg):
+        print("%s [%s] %s" % (now(), self.tag, msg), flush=True)
+
+    def check_stop(self):
+        if self.stopping:
+            raise Stop()
+
+    def sleep(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.check_stop()
+            time.sleep(min(1.0, max(0.0, end - time.time())))
+
+    def run(self, argv, timeout=120, check=True):
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        if check and p.returncode != 0:
+            raise RuntimeError("%s failed (%d): %s" % (" ".join(argv[:3]), p.returncode, p.stdout.strip()[-400:]))
+        return p
+
+    def quietly(self, argv, timeout=120):
+        """Run a cleanup command whose failure must not stop the cleanup."""
+        try:
+            return self.run(argv, timeout=timeout, check=False).returncode
+        except subprocess.TimeoutExpired:
+            self.log("timed out: %s" % " ".join(argv[:3]))
+            return -1
+
+    def guest(self, command, timeout=60, check=True):
+        """Run a shell command inside the VM through the Tart guest agent."""
+        return self.run([self.tart, "exec", self.vm, "/bin/zsh", "-lc", command], timeout=timeout, check=check)
+
+    def secret(self, service):
+        p = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            raise RuntimeError("keychain item %r not found or keychain locked" % service)
+        return p.stdout.strip()
+
+    def proxy_url(self):
+        proxy = self.cfg["proxy"]
+        return proxy["url"] if "url" in proxy else self.secret(proxy["keychain_service"])
+
+    def preflight_host(self):
+        if not (os.path.isfile(self.vmgate) and os.access(self.vmgate, os.X_OK)):
+            sys.exit("vmgate not found at %s" % self.vmgate)
+        if "--net-fd" not in self.run([self.tart, "run", "--help"], check=False).stdout:
+            sys.exit("this tart has no --net-fd option; version 2.41.0 or later is required")
+
+    # -- GitHub -------------------------------------------------------------
+
+    def token(self):
+        auth = self.cfg["auth"]
+        if auth["type"] == "pat":
+            if "token_path" in auth:
+                with open(os.path.expanduser(auth["token_path"])) as f:
+                    return f.read().strip()
+            return self.secret(auth["keychain_service"])
+        tok, exp = self._app_token
+        if tok and time.time() < exp - 300:
+            return tok
+        b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+        t = int(time.time())
+        signing = b64(b'{"alg":"RS256","typ":"JWT"}') + b"." + b64(
+            json.dumps({"iat": t - 60, "exp": t + 540, "iss": str(auth["app_id"])}).encode())
+        sig = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-sign", os.path.expanduser(auth["private_key_path"])],
+                             input=signing, stdout=subprocess.PIPE, check=True).stdout
+        jwt = (signing + b"." + b64(sig)).decode()
+        _, body = self.api("POST", "/app/installations/%s/access_tokens" % auth["installation_id"], bearer=jwt)
+        exp = datetime.datetime.strptime(body["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+        self._app_token = (body["token"], exp)
+        return body["token"]
+
+    def api(self, method, path, body=None, bearer=None, ok=(200, 201, 204)):
+        url = self.cfg.get("api_url", "https://api.github.com").rstrip("/") + path
+        req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None)
+        req.add_header("Authorization", "Bearer " + (bearer or self.token()))
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", API_VERSION)
+        req.add_header("User-Agent", "runner-slot")
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            if e.code in ok:
+                return e.code, None
+            raise RuntimeError("GitHub %s %s -> HTTP %d: %s" % (method, path, e.code, e.read().decode(errors="replace")[:300]))
+
+    def runners_path(self):
+        if self.cfg["scope"] == "org":
+            return "/orgs/%s/actions/runners" % self.cfg["owner"]
+        return "/repos/%s/%s/actions/runners" % (self.cfg["owner"], self.cfg["repo"])
+
+    def mint(self, name):
+        _, body = self.api("POST", self.runners_path() + "/generate-jitconfig", {
+            "name": name,
+            "runner_group_id": int(self.cfg.get("runner_group_id", 1)),
+            "labels": self.cfg["labels"],
+            "work_folder": "_work",
+        })
+        self.runner_id = body["runner"]["id"]
+        return body["encoded_jit_config"]
+
+    def unregister(self):
+        if self.runner_id is None:
+            return
+        try:
+            status, _ = self.api("DELETE", "%s/%s" % (self.runners_path(), self.runner_id), ok=(204, 404, 422))
+            self.log("runner %s registration %s" % (self.runner_id, "removed" if status == 204 else "already gone"))
+        except Exception as e:  # noqa: BLE001 - best effort, GitHub drops offline ephemeral runners itself
+            self.log("could not remove runner %s: %s" % (self.runner_id, e))
+        self.runner_id = None
+
+    def sweep_stale_runners(self):
+        """Remove offline registrations left behind by an earlier crash of this slot."""
+        prefix = "%s-%s-" % (self.cfg.get("name_prefix", "studio"), self.slot)
+        page = 1
+        while True:
+            _, body = self.api("GET", "%s?per_page=100&page=%d" % (self.runners_path(), page))
+            for r in body.get("runners", []):
+                if r["name"].startswith(prefix) and r["status"] == "offline":
+                    self.runner_id = r["id"]
+                    self.unregister()
+            if len(body.get("runners", [])) < 100:
+                return
+            page += 1
+
+    # -- VM -----------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def golden_lock(self, exclusive):
+        with open(os.path.join(self.statedir, "golden.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    @staticmethod
+    def reap(proc, grace=20):
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def destroy_vm(self, name=None):
+        """Stop and delete a VM by name. Safe to call when it does not exist."""
+        name = name or self.vm
+        self.quietly([self.tart, "stop", name, "--timeout", "5"], timeout=60)
+        self.reap(self.vmproc)
+        self.vmproc = None
+        self.quietly([self.tart, "delete", name], timeout=120)
+
+    def start_vm(self, name, gateway=True, label="vm"):
+        """Start `tart run` for `name`. With gateway=True its only NIC is a socketpair to vmgate."""
+        argv = [self.tart, "run", "--no-graphics", "--no-audio", "--no-clipboard"]
+        with open(os.path.join(self.logdir, "%s.vm.log" % label), "ab") as vmlog:
+            if not gateway:
+                self.vmproc = subprocess.Popen(argv + [name], stdout=vmlog, stderr=vmlog, stdin=subprocess.DEVNULL)
+                return
+            vm_end, gw_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            for s in (vm_end, gw_end):
+                # Tart does not size the socket it is handed. Same sizes Tart uses for Softnet.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+            env = dict(os.environ, VMGATE_PROXY=self.proxy_url())
+            gate_argv = [self.vmgate, "-vm-fd", str(gw_end.fileno()), "-dns", self.cfg.get("dns_upstream", "1.1.1.1:53")]
+            gate_argv += self.cfg.get("vmgate_extra_args", [])
+            with open(os.path.join(self.logdir, "%s.net.log" % label), "ab") as netlog:
+                self.gate = subprocess.Popen(gate_argv, pass_fds=[gw_end.fileno()], env=env,
+                                             stdout=netlog, stderr=netlog, stdin=subprocess.DEVNULL)
+            self.vmproc = subprocess.Popen(argv + ["--net-fd=%d" % vm_end.fileno(), name], pass_fds=[vm_end.fileno()],
+                                           stdout=vmlog, stderr=vmlog, stdin=subprocess.DEVNULL)
+            vm_end.close()
+            gw_end.close()
+
+    def wait_for_agent(self, name):
+        deadline = time.time() + int(self.cfg.get("boot_timeout_seconds", 300))
+        while time.time() < deadline:
+            self.check_stop()
+            if self.vmproc.poll() is not None:
+                raise RuntimeError("tart run exited during boot (code %s), see the .vm.log" % self.vmproc.returncode)
+            if self.gate is not None and self.gate.poll() is not None:
+                raise RuntimeError("vmgate exited during boot (code %s), see the .net.log" % self.gate.returncode)
+            try:
+                if self.run([self.tart, "exec", name, "/usr/bin/true"], timeout=20, check=False).returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(3)
+        raise RuntimeError("guest agent did not answer within the boot timeout")
+
+    def wait_for_network(self):
+        last = ""
+        for _ in range(20):
+            self.check_stop()
+            # no -f: any HTTP status proves DNS, TCP and TLS work; a shared proxy address may be rate limited
+            p = self.guest("curl -sS -m 15 -o /dev/null https://api.github.com/", timeout=40, check=False)
+            if p.returncode == 0:
+                return
+            last = p.stdout.strip()[-200:]
+            time.sleep(3)
+        raise RuntimeError("VM cannot reach api.github.com through the gateway: %s" % last)
+
+    def teardown(self):
+        """Destroy everything this cycle created. Every step runs even if an earlier one fails."""
+        self.reap(self.runner, grace=5)
+        self.runner = None
+        self.destroy_vm()
+        self.reap(self.gate)
+        self.gate = None
+        self.unregister()
+
+    # -- golden image -------------------------------------------------------
+
+    def stamp(self):
+        return os.path.join(self.statedir, "golden.stamp")
+
+    def golden_is_stale(self):
+        days = float(self.cfg.get("golden_refresh_days", 7))
+        if days <= 0:
+            return False
+        try:
+            return time.time() - os.path.getmtime(self.stamp()) > days * 86400
+        except OSError:
+            return True
+
+    def build_golden(self, from_upstream=False, force=False):
+        """Boot a copy of the image on Tart's ordinary NAT network, install the newest
+        Actions runner, and swap it in as the golden image. Uses one VM allowance."""
+        with open(os.path.join(self.statedir, "build.lock"), "w") as lock:
+            while True:  # one build at a time across slots
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.sleep(5)
+            if not (from_upstream or force) and not self.golden_is_stale():
+                return  # another slot refreshed it while this one waited
+            self._build_golden(from_upstream)
+
+    def _build_golden(self, from_upstream):
+        nxt, old = self.golden + "-next", self.golden + "-old"
+        have_golden = self.run([self.tart, "get", self.golden], check=False).returncode == 0
+        source = self.cfg["upstream_image"] if (from_upstream or not have_golden) else self.golden
+        self.log("building golden image from %s" % source)
+        self.destroy_vm(nxt)
+        self.run([self.tart, "clone", source, nxt], timeout=6 * 3600)
+        size = []
+        if self.cfg.get("vm_cpu"):
+            size += ["--cpu", str(self.cfg["vm_cpu"])]
+        if self.cfg.get("vm_memory_mb"):
+            size += ["--memory", str(self.cfg["vm_memory_mb"])]
+        if size:
+            self.run([self.tart, "set", nxt] + size)
+        try:
+            self.start_vm(nxt, gateway=False, label="golden")
+            self.wait_for_agent(nxt)
+            # zsh -l provides the login PATH (Homebrew); bash runs the script with strict error handling.
+            p = self.run([self.tart, "exec", nxt, "/bin/zsh", "-lc", 'exec /bin/bash -euo pipefail -c "$1"',
+                          "runner-slot", RUNNER_UPDATE], timeout=900)
+            self.log("runner version in golden image: %s" % p.stdout.strip().splitlines()[-1])
+        finally:
+            self.quietly([self.tart, "stop", nxt, "--timeout", "30"], timeout=90)
+            self.reap(self.vmproc, grace=60)
+            self.vmproc = None
+        with self.golden_lock(exclusive=True):
+            self.quietly([self.tart, "delete", old])
+            if have_golden:
+                self.run([self.tart, "rename", self.golden, old])
+            self.run([self.tart, "rename", nxt, self.golden])
+            self.quietly([self.tart, "delete", old])
+            with open(self.stamp(), "w") as f:
+                f.write(now() + "\n")
+        self.log("golden image ready")
+
+    # -- one job ------------------------------------------------------------
+
+    def watch_runner_output(self, proc):
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            self.log("runner: " + line)
+            if "Listening for Jobs" in line:
+                self.state, self.state_since = "idle", time.time()
+            elif "Running job:" in line:
+                self.state, self.state_since = "busy", time.time()
+            elif "completed with result:" in line:
+                self.state, self.state_since = "done", time.time()
+
+    def cycle(self):
+        """One VM, at most one job. Returns normally after a job or a planned recycle."""
+        name = "%s-%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot, time.strftime("%Y%m%d-%H%M%S"))
+        free_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
+        if free_gb < float(self.cfg.get("min_free_gb", 40)):
+            raise RuntimeError("only %.0f GB free on the home volume" % free_gb)
+        if self.golden_is_stale():
+            try:
+                self.build_golden()
+            except Stop:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if self.run([self.tart, "get", self.golden], check=False).returncode != 0:
+                    raise
+                retry = time.time() - float(self.cfg.get("golden_refresh_days", 7)) * 86400 + 6 * 3600
+                with open(self.stamp(), "a"):
+                    os.utime(self.stamp(), (retry, retry))
+                self.log("golden refresh failed, keeping the current image and retrying in 6 h: %s" % e)
+        self.destroy_vm()
+        with self.golden_lock(exclusive=False):
+            self.run([self.tart, "clone", self.golden, self.vm], timeout=600)
+        self.state, self.state_since = "booting", time.time()
+        self.start_vm(self.vm, gateway=True, label=name)
+        self.wait_for_agent(self.vm)
+        self.wait_for_network()
+        jit = self.mint(name)
+        self.log("runner %s registered (id %s), VM %s up" % (name, self.runner_id, self.vm))
+        self.runner = subprocess.Popen(
+            [self.tart, "exec", self.vm, "/bin/zsh", "-lc",
+             'cd "$HOME/actions-runner" && exec ./run.sh --jitconfig "$1"', "runner-slot", jit],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
+        del jit
+        threading.Thread(target=self.watch_runner_output, args=(self.runner,), daemon=True).start()
+
+        idle_limit = float(self.cfg.get("idle_recycle_minutes", 720)) * 60
+        job_limit = float(self.cfg.get("max_job_minutes", 360)) * 60
+        while self.runner.poll() is None:
+            self.check_stop()
+            if self.vmproc.poll() is not None:
+                raise RuntimeError("VM stopped on its own")
+            if self.gate.poll() is not None:
+                raise RuntimeError("vmgate exited, VM has no network")
+            age = time.time() - self.state_since
+            if self.state in ("booting", "idle") and idle_limit > 0 and age > idle_limit:
+                self.log("no job for %.0f min, recycling the VM" % (age / 60))
+                return
+            if self.state == "busy" and job_limit > 0 and age > job_limit:
+                self.log("job exceeded %.0f min, destroying the VM" % (job_limit / 60))
+                return
+            time.sleep(2)
+        time.sleep(0.5)  # let the reader thread drain the last lines
+        code = self.runner.returncode
+        if self.state not in ("busy", "done"):
+            raise RuntimeError("runner exited with code %s before taking a job" % code)
+        self.log("runner exited with code %s after its job" % code)
+        self.runner_id = None  # GitHub removes a just-in-time runner once its job is finished
+
+    def loop(self):
+        self.preflight_host()
+        self.log("starting; VM name %s, golden image %s" % (self.vm, self.golden))
+        failures = 0
+        try:
+            self.sweep_stale_runners()
+        except Exception as e:  # noqa: BLE001
+            self.log("stale runner sweep failed: %s" % e)
+        while True:
+            try:
+                self.cycle()
+                failures = 0
+            except Stop:
+                self.log("stop requested")
+                self.teardown()
+                return
+            except Exception as e:  # noqa: BLE001
+                failures += 1
+                self.log("ERROR: %s" % e)
+            try:
+                self.teardown()
+            except Exception as e:  # noqa: BLE001
+                self.log("teardown problem: %s" % e)
+            if self.stopping:
+                return
+            if failures:
+                delay = min(300, 15 * 2 ** (failures - 1))
+                self.log("backing off %d s after %d consecutive failure(s)" % (delay, failures))
+                try:
+                    self.sleep(delay)
+                except Stop:
+                    return
+            self.prune_logs()
+
+    def prune_logs(self):
+        cutoff = time.time() - float(self.cfg.get("log_retention_days", 30)) * 86400
+        for f in os.listdir(self.logdir):
+            p = os.path.join(self.logdir, f)
+            if f.endswith((".net.log", ".vm.log")) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+
+    # -- self-test ----------------------------------------------------------
+
+    def selftest(self):
+        results = []
+
+        def check(title, ok, detail=""):
+            results.append(ok)
+            print("%s  %s%s" % ("PASS" if ok else "FAIL", title, ("  [%s]" % detail) if detail else ""), flush=True)
+
+        def host(cmd):
+            return subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+
+        router = host("/sbin/route -n get default | awk '/gateway:/{print $2}'")
+        iface = host("/sbin/route -n get default | awk '/interface:/{print $2}'")
+        host_ip = host("/usr/sbin/ipconfig getifaddr %s" % iface) if iface else ""
+        home_ip = host("/usr/bin/curl -fsS -m 15 https://api.ipify.org")
+        self.preflight_host()
+        log = os.path.join(self.logdir, "selftest.net.log")
+        if os.path.exists(log):
+            os.remove(log)
+        try:
+            self.destroy_vm()
+            with self.golden_lock(exclusive=False):
+                self.run([self.tart, "clone", self.golden, self.vm], timeout=600)
+            self.start_vm(self.vm, gateway=True, label="selftest")
+            self.wait_for_agent(self.vm)
+            check("VM booted and the guest agent answers", True)
+            ip = self.run([self.tart, "ip", self.vm, "--resolver=agent", "--wait", "30"], check=False).stdout.strip()
+            check("VM address comes from the gateway's DHCP", ip.startswith("192.168.127."), ip)
+            try:
+                self.wait_for_network()
+                check("HTTPS to api.github.com works by name", True)
+            except RuntimeError as e:
+                check("HTTPS to api.github.com works by name", False, str(e))
+            egress = self.guest("curl -fsS -m 20 https://api.ipify.org", check=False).stdout.strip()
+            check("VM egress address differs from the home address", bool(egress) and egress != home_ip,
+                  "vm=%s home=%s" % (egress, home_ip))
+            if router:
+                p = self.guest("curl -s -m 6 -o /dev/null http://%s/" % router, check=False)
+                check("home router %s is unreachable from the VM" % router, p.returncode != 0, "curl exit %d" % p.returncode)
+            if host_ip:
+                p = self.guest("nc -z -G 4 %s 22" % host_ip, check=False)
+                check("this Mac (%s) is unreachable from the VM" % host_ip, p.returncode != 0, "nc exit %d" % p.returncode)
+            p = self.guest("dig +tries=1 +time=3 @8.8.8.8 github.com | grep -q 'status: NOERROR'", check=False)
+            check("UDP to the outside goes nowhere", p.returncode != 0)
+            p = self.guest('cd "$HOME/actions-runner" && ./config.sh --version', check=False)
+            check("Actions runner is installed", p.returncode == 0, p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "")
+            p = self.guest("xcodebuild -version | head -1", check=False)
+            check("Xcode is selected", p.returncode == 0, p.stdout.strip())
+        finally:
+            self.teardown()
+        if (router or host_ip) and os.path.exists(log):
+            blocked = sum(1 for line in open(log, errors="replace") if "BLOCKED" in line)
+            check("gateway logged the refused private destinations", blocked >= 1, "%d BLOCKED lines in %s" % (blocked, log))
+        print("\n%d passed, %d failed" % (results.count(True), results.count(False)))
+        return 0 if all(results) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--slot", default="1")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--build-golden", action="store_true")
+    ap.add_argument("--from-upstream", action="store_true")
+    args = ap.parse_args()
+    with open(os.path.expanduser(args.config)) as f:
+        cfg = json.load(f)
+    slot = Slot(cfg, "selftest" if args.selftest else ("golden" if args.build_golden else args.slot))
+
+    def on_signal(_signum, _frame):
+        slot.stopping = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    if args.selftest:
+        sys.exit(slot.selftest())
+    if args.build_golden:
+        slot.build_golden(from_upstream=args.from_upstream, force=True)
+        return
+    slot.loop()
+
+
+if __name__ == "__main__":
+    main()

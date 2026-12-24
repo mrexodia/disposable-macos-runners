@@ -1,0 +1,17 @@
+/build/
+__pycache__/
+config.json
+github-token
+*.pem
+
+# written by the test rigs
+/tests/slot/base/
+/tests/slot/state/
+/tests/slot/config.json
+/tests/slot/*.log
+/tests/slot/*.bin
+/tests/gateway/www/
+/tests/gateway/dnsd-bin
+/tests/gateway/*.log
+/tests/gateway/*.conf
+/tests/gateway/*.key

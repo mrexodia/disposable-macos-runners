@@ -1,0 +1,23 @@
+{
+  "scope": "repo",
+  "owner": "OWNER",
+  "repo": "REPO",
+  "auth": { "type": "pat", "token_path": "~/studio-ci/github-token" },
+  "proxy": { "url": "socks5://user:pass@proxy.example.net:1080" },
+  "dns_upstream": "1.1.1.1:53",
+  "runner_group_id": 1,
+  "labels": ["self-hosted", "macOS", "ARM64", "studio-vm"],
+  "name_prefix": "studio",
+  "upstream_image": "ghcr.io/cirruslabs/macos-runner:golden-gate",
+  "golden_image": "runner-golden",
+  "golden_refresh_days": 7,
+  "vm_cpu": 4,
+  "vm_memory_mb": 16384,
+  "idle_recycle_minutes": 720,
+  "max_job_minutes": 360,
+  "boot_timeout_seconds": 300,
+  "min_free_gb": 40,
+  "log_retention_days": 30,
+  "base_dir": "~/studio-ci",
+  "tart": "/opt/homebrew/bin/tart"
+}
