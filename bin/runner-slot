@@ -7,6 +7,7 @@ Modes
   runner-slot --config C --selftest          boot one VM through the gateway, check it, destroy it
   runner-slot --config C --build-golden      build or refresh the golden image (runner updated)
               [--from-upstream]              ... starting from the upstream image instead of the current golden
+  runner-slot --config C --slot N --register register slot N once, registration token on stdin (auth type "registered")
 
 Python 3.7+, standard library only.
 """
@@ -17,6 +18,7 @@ import datetime
 import fcntl
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -370,8 +372,8 @@ class Slot:
             elif "completed with result:" in line:
                 self.state, self.state_since = "done", time.time()
 
-    def cycle(self):
-        """One VM, at most one job. Returns normally after a job or a planned recycle."""
+    def prepare_vm(self):
+        """Boot a fresh VM behind the gateway. Returns the name used for its logs."""
         name = "%s-%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot, time.strftime("%Y%m%d-%H%M%S"))
         free_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
         if free_gb < float(self.cfg.get("min_free_gb", 40)):
@@ -395,6 +397,11 @@ class Slot:
         self.start_vm(self.vm, gateway=True, label=name)
         self.wait_for_agent(self.vm)
         self.wait_for_network()
+        return name
+
+    def cycle(self):
+        """One VM, at most one job. Returns normally after a job or a planned recycle."""
+        name = self.prepare_vm()
         jit = self.mint(name)
         self.log("runner %s registered (id %s), VM %s up" % (name, self.runner_id, self.vm))
         self.runner = subprocess.Popen(
@@ -526,6 +533,191 @@ class Slot:
         return 0 if all(results) else 1
 
 
+SANDBOX = r'''(version 1)
+(allow default)
+(deny file-write* (subpath "%(root)s"))
+(allow file-write* (subpath "%(root)s/_diag") (subpath "%(root)s/_work")
+                   (regex #"^%(root)s/\.(runner|credentials)[^/]*$"))
+(deny process-exec* (subpath "%(root)s"))
+(allow process-exec* (literal "%(root)s/bin/Runner.Listener") (literal "%(root)s/bin/Runner.Worker"))
+'''
+GUEST_WORKER = ('cd "$HOME/actions-runner" && exec ./bin/Runner.Worker spawnclient 3 4 '
+                '3<&0 4> >(exec cat >/dev/null 2>&1) </dev/null')
+
+
+class RegisteredSlot(Slot):
+    """A runner registered once. GitHub's Runner.Listener stays on this Mac and holds the
+    registration; every job goes to GitHub's Runner.Worker in a fresh VM through worker-shim.
+
+    The listener runs in a sandbox that cannot modify its own program files, so a runner
+    update can never put a real worker, and with it a job, on this Mac."""
+
+    def __init__(self, cfg, slot):
+        super().__init__(cfg, slot)
+        self.root = os.path.realpath(os.path.join(self.base, "listener", self.tag))
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        self.sockpath = os.path.join(self.statedir, self.tag + ".sock")
+        self.listener = self.server = self.job = None
+
+    def sweep_stale_runners(self):
+        pass  # the registration is permanent
+
+    # -- listener -----------------------------------------------------------
+
+    def sync_listener(self):
+        """Take the listener from the untouched VM, so it always matches the worker there."""
+        want = self.guest('"$HOME/actions-runner/bin/Runner.Listener" --version').stdout.strip().splitlines()[-1]
+        stamp = os.path.join(self.root, "version")
+        try:
+            with open(stamp) as f:
+                if f.read().strip() == want:
+                    return
+        except OSError:
+            pass
+        if self.job_waiting():
+            return  # do not drop a job for an update, the next VM will do
+        self.stop_listener()
+        new, cur = os.path.join(self.root, "new"), os.path.join(self.root, "bin")
+        shutil.rmtree(new, ignore_errors=True)
+        os.mkdir(new)
+        src = subprocess.Popen([self.tart, "exec", self.vm, "/bin/zsh", "-lc", 'exec tar -C "$HOME/actions-runner" -cf - bin'],
+                               stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        unpack = subprocess.run(["/usr/bin/tar", "-xf", "-", "-C", new], stdin=src.stdout)
+        src.stdout.close()
+        if src.wait() != 0 or unpack.returncode != 0:
+            raise RuntimeError("could not copy the listener out of the VM")
+        worker = os.path.join(new, "bin", "Runner.Worker")
+        os.remove(worker)
+        shutil.copy(os.path.join(self.base, "bin", "worker-shim"), worker)
+        os.chmod(worker, 0o755)
+        shutil.rmtree(cur, ignore_errors=True)
+        os.rename(os.path.join(new, "bin"), cur)
+        os.rmdir(new)
+        for d in ("externals", "_diag", "_work"):
+            os.makedirs(os.path.join(self.root, d), exist_ok=True)
+        with open(stamp, "w") as f:
+            f.write(want + "\n")
+        self.log("listener %s installed" % want)
+
+    def register(self, token):
+        """Register this slot with the token from GitHub's "New self-hosted runner" page."""
+        self.preflight_host()
+        try:
+            self.prepare_vm()
+            self.sync_listener()
+        finally:
+            self.teardown()
+        for f in os.listdir(self.root):
+            if f.startswith((".runner", ".credentials")):
+                os.remove(os.path.join(self.root, f))
+        url = "https://github.com/" + self.cfg["owner"] + ("" if self.cfg["scope"] == "org" else "/" + self.cfg["repo"])
+        subprocess.run([os.path.join(self.root, "bin", "Runner.Listener"), "configure", "--unattended", "--replace",
+                        "--disableupdate", "--url", url, "--labels", ",".join(self.cfg["labels"]), "--work", "_work",
+                        "--name", "%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot)],
+                       cwd=self.root, env=dict(os.environ, ACTIONS_RUNNER_INPUT_TOKEN=token), check=True)
+
+    def start_listener(self):
+        if self.listener is not None and self.listener.poll() is None:
+            return
+        profile = os.path.join(self.statedir, self.tag + ".sb")
+        with open(profile, "w") as f:
+            f.write(SANDBOX % {"root": self.root})
+        self.listener = subprocess.Popen(
+            ["/usr/bin/sandbox-exec", "-f", profile, os.path.join(self.root, "bin", "Runner.Listener"), "run"],
+            cwd=self.root, env=dict(os.environ, STUDIO_CI_SOCKET=self.sockpath),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.watch_listener_output, args=(self.listener,), daemon=True).start()
+
+    def watch_listener_output(self, proc):
+        for line in proc.stdout:
+            if line.strip():
+                self.log("listener: " + line.rstrip())
+
+    def stop_listener(self):
+        if self.listener is None:
+            return
+        if self.listener.poll() is None:
+            self.listener.send_signal(signal.SIGINT)  # lets it close its session with GitHub
+            try:
+                self.listener.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.listener.kill()
+                self.listener.wait()
+        self.listener = None
+
+    # -- one job ------------------------------------------------------------
+
+    def job_waiting(self):
+        return self.server is not None and bool(select.select([self.server], [], [], 0)[0])
+
+    def check_health(self):
+        self.check_stop()
+        if self.vmproc.poll() is not None:
+            raise RuntimeError("VM stopped on its own")
+        if self.gate.poll() is not None:
+            raise RuntimeError("vmgate exited, VM has no network")
+
+    def cycle(self):
+        try:
+            self._cycle()
+        except Stop:
+            raise
+        except Exception:
+            # Without a VM, leave new jobs to other runners. A job already accepted keeps waiting.
+            if self.job is None and not self.job_waiting():
+                self.stop_listener()
+            raise
+
+    def _cycle(self):
+        self.prepare_vm()
+        self.sync_listener()
+        self.start_listener()
+        self.log("VM %s ready" % self.vm)
+        ready = time.time()
+        idle_limit = float(self.cfg.get("idle_recycle_minutes", 720)) * 60
+        while not select.select([self.server], [], [], 2)[0]:
+            self.check_health()
+            if self.listener.poll() is not None:
+                raise RuntimeError("listener exited with code %s" % self.listener.returncode)
+            if idle_limit > 0 and time.time() - ready > idle_limit:
+                self.log("no job for %.0f min, recycling the VM" % (idle_limit / 60))
+                return
+        self.job, _ = self.server.accept()
+        with open(os.path.join(self.root, ".runner"), "rb") as f:  # settings only, the credentials stay here
+            subprocess.run([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'cat > "$HOME/actions-runner/.runner"'],
+                           stdin=f, check=True, timeout=30)
+        self.job.sendall(json.dumps([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'exec /bin/bash -c "$1"',
+                                     "runner-slot", GUEST_WORKER]).encode() + b"\n")
+        started = time.time()
+        self.log("job started in VM %s" % self.vm)
+        job_limit = float(self.cfg.get("max_job_minutes", 360)) * 60
+        while not select.select([self.job], [], [], 1)[0]:  # readable means the shim is gone
+            self.check_health()
+            if job_limit > 0 and time.time() - started > job_limit:
+                self.log("job exceeded %.0f min, destroying the VM" % (job_limit / 60))
+                return
+        self.log("job finished after %.0f s" % (time.time() - started))
+
+    def teardown(self):
+        super().teardown()
+        if self.job is not None:
+            self.job.close()
+            self.job = None
+
+    def loop(self):
+        if not os.path.exists(os.path.join(self.root, ".runner")):
+            sys.exit("slot %s is not registered, run --register first" % self.slot)
+        if os.path.exists(self.sockpath):
+            os.remove(self.sockpath)
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(self.sockpath)
+        self.server.listen(1)
+        try:
+            super().loop()
+        finally:
+            self.stop_listener()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
@@ -533,10 +725,15 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--build-golden", action="store_true")
     ap.add_argument("--from-upstream", action="store_true")
+    ap.add_argument("--register", action="store_true")
     args = ap.parse_args()
     with open(os.path.expanduser(args.config)) as f:
         cfg = json.load(f)
-    slot = Slot(cfg, "selftest" if args.selftest else ("golden" if args.build_golden else args.slot))
+    registered = cfg["auth"]["type"] == "registered"
+    if args.register and not registered:
+        sys.exit('--register needs "auth": {"type": "registered"} in the config')
+    kind = RegisteredSlot if registered and not (args.selftest or args.build_golden) else Slot
+    slot = kind(cfg, "selftest" if args.selftest else ("golden" if args.build_golden else args.slot))
 
     def on_signal(_signum, _frame):
         slot.stopping = True
@@ -548,6 +745,9 @@ def main():
         sys.exit(slot.selftest())
     if args.build_golden:
         slot.build_golden(from_upstream=args.from_upstream, force=True)
+        return
+    if args.register:
+        slot.register(sys.stdin.readline().strip())
         return
     slot.loop()
 

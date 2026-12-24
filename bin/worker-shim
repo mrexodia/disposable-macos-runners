@@ -1,0 +1,63 @@
+#!/usr/bin/python3
+"""Installed as bin/Runner.Worker next to GitHub's Runner.Listener on the Mac.
+
+The listener starts one worker per job and sends it the job, and possibly a
+cancellation, over a pipe. This passes that pipe to the real worker in the slot's VM
+and returns its exit code. It does not interpret the messages.
+
+The slot process owns the VM. It answers on a Unix socket once the VM is ready, and
+destroys the VM when this process exits, however that happens.
+"""
+import json
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+
+VM_WAIT_SECONDS = 900
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1].lower() != "spawnclient":
+        sys.exit("worker-shim: only the runner listener should start this")
+    job_pipe = int(sys.argv[2])  # argv[3] is a back channel the worker never writes to
+
+    # Read at once: the listener gives up if the job message is not taken within 30 s.
+    chunks = queue.Queue()
+
+    def drain():
+        while True:
+            data = os.read(job_pipe, 65536)
+            chunks.put(data)
+            if not data:
+                return
+
+    threading.Thread(target=drain, daemon=True).start()
+
+    slot = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    slot.settimeout(VM_WAIT_SECONDS)
+    slot.connect(os.environ["STUDIO_CI_SOCKET"])
+    line = slot.makefile("r").readline()
+    if not line:
+        sys.exit("worker-shim: the slot closed the connection before a VM was ready")
+    worker = subprocess.Popen(json.loads(line), stdin=subprocess.PIPE)
+
+    def feed():
+        try:
+            for data in iter(chunks.get, b""):
+                worker.stdin.write(data)
+                worker.stdin.flush()
+            worker.stdin.close()
+        except BrokenPipeError:
+            pass  # the worker has exited, its exit code says why
+
+    threading.Thread(target=feed, daemon=True).start()
+    code = worker.wait()
+    sys.stdout.flush()
+    os._exit(code if code >= 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
