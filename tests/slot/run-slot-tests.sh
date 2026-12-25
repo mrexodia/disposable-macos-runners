@@ -9,7 +9,8 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1"; echo "      (condition: $2)"
 SLOT=$ROOT/bin/runner-slot
 
 printf '#!/bin/sh\ncase "$*" in *runner-slot-github*) echo github_pat_TESTTOKEN;; *runner-slot-proxy*) echo socks5://u:p@127.0.0.1:9;; *) exit 44;; esac\n' > /usr/bin/security; chmod +x /usr/bin/security
-trap 'rm -f /usr/bin/security; pkill -f fake-github.py; pkill -f "fake-tart run"; pkill -x vmgate' EXIT
+printf '#!/bin/sh\nshift 2\nexec "$@"\n' > /usr/bin/sandbox-exec; chmod +x /usr/bin/sandbox-exec
+trap 'rm -f /usr/bin/security /usr/bin/sandbox-exec; pkill -f fake-github.py; pkill -f "fake-tart run"; pkill -x vmgate' EXIT
 
 setup() { # $1 = scenario, $2 = api mode, extra config json fragment in $3
   pkill -f fake-github.py; pkill -f "fake-tart run"; pkill -x vmgate; sleep 0.2
@@ -108,6 +109,11 @@ check "failure logged, current image kept"         'grep -q "golden refresh fail
 check "slot carries on serving jobs"               'grep -q "registered (id 4242)" out.log'
 check "retry deferred, not attempted every cycle"  '[ "$(grep -c "building golden image" out.log)" = 1 ]'
 
+echo "== 7b2. new image is shut down from inside, never cut off"
+setup job
+timeout 30 python3 $SLOT --config config.json --build-golden > out.log 2>&1
+check "guest shutdown comes before the swap"       '[ "$(grep -nE "shutdown -h now|^stop runner-golden-next|^rename runner-golden-next" state/tart.log | tail -3 | cut -d: -f2 | cut -d" " -f1 | tr "\n" " ")" = "exec stop rename " ]'
+
 echo "== 7c. host not ready"
 setup job; sed -i 's#"vmgate": "[^"]*"#"vmgate": "/nonexistent/vmgate"#' config.json
 timeout 10 python3 $SLOT --config config.json --slot 1 > out.log 2>&1; rc=$?
@@ -152,6 +158,64 @@ open("sig.bin", "wb").write(base64.urlsafe_b64decode(pad(sig))); open("msg.bin",
 subprocess.check_call("openssl rsa -in app.pem -pubout -out pub.pem 2>/dev/null && openssl dgst -sha256 -verify pub.pem -signature sig.bin msg.bin >/dev/null", shell=True)
 claims = json.loads(base64.urlsafe_b64decode(pad(p))); assert claims["iss"] == "12345" and 0 < claims["exp"] - claims["iat"] <= 600
 PY
+
+setup_registered() { # $1 = scenario, $2 = extra config json fragment, $3 = "new" to skip registration
+  setup "$1" ok "$2"
+  sed -i 's#"auth": {[^}]*}#"auth": {"type": "registered"}#' config.json
+  mkdir -p state/dist/bin base/bin; cp fake-listener state/dist/bin/Runner.Listener; echo real > state/dist/bin/Runner.Worker
+  cp "$ROOT/bin/worker-shim" base/bin/; echo REGTOKEN > state/regtoken
+  [ "$3" = new ] || timeout 30 python3 $SLOT --config config.json --slot 1 --register state/regtoken > register.log 2>&1
+}
+serve() { # $1 = seconds, $2 = condition that ends the run early
+  timeout "$1" python3 $SLOT --config config.json --slot 1 > out.log 2>&1 & PID=$!
+  for i in $(seq $(($1 * 2 - 6))); do eval "$2" && break; sleep 0.5; done; kill -TERM $PID; wait $PID; rc=$?
+}
+LISTENER=base/listener/slot-1
+
+echo "== 10. registered once: listener on the host, worker in the VM"
+setup_registered job
+check "registered with name, labels, url and no updates" 'grep -q "^configure --unattended --replace --disableupdate --url https://github.com/acme/widgets --labels self-hosted,macOS,ARM64,studio-vm --work _work --name studio-1$" state/listener.log'
+check "registration VM removed, token not logged"  '[ ! -e state/vm-ci-slot-1 ] && ! grep -rq REGTOKEN register.log base/logs base/state'
+serve 40 '[ "$(grep -c "^exit 100" state/listener.log)" -ge 2 ]'
+check "two jobs succeeded"                         '[ "$(grep -c "^exit 100" state/listener.log)" -ge 2 ]'
+check "200 KB job message reached the VM intact"   '[ "$(grep "^sent" state/listener.log | head -1 | cut -d" " -f2)" = "$(grep "worker got" state/tart.log | head -1 | cut -d" " -f3)" ]'
+check "a new VM for every job"                     '[ "$(grep -c "^clone runner-golden ci-slot-1" state/tart.log)" -ge 3 ]'
+check "one registration serves all jobs"           '[ "$(grep -c "^configure" state/listener.log)" = 1 ]'
+check "VM got the settings but no credentials"     'grep -q agentName state/guest.runner && ! grep -q SECRET-CREDENTIALS state/tart.log state/guest.runner'
+check "shim sits where the real worker was"        'cmp -s $LISTENER/bin/Runner.Worker "$ROOT/bin/worker-shim"'
+check "GitHub API never called"                    '[ ! -s state/api.log ]'
+check "stop: clean, VM and listener gone, registration kept" '[ $rc = 0 ] && [ ! -e state/vm-ci-slot-1 ] && ! pgrep -f "Runner.Listener run" >/dev/null && [ -e $LISTENER/.credentials ]'
+
+echo "== 10b. cancellation"
+setup_registered cancel; serve 25 'grep -q "^exit" state/listener.log'
+check "cancel message and its exit code pass through" 'grep -q "worker got message type 2" state/tart.log && grep -q "^exit 103" state/listener.log'
+
+echo "== 10c. GitHub retires the installed version"
+setup_registered retired; touch -d "2 days ago" base/state/golden.stamp; serve 60 'grep -q "^exit 100" state/listener.log'
+check "image refreshed, new listener serves jobs"  'grep -q "no longer accepts this runner version" out.log && grep -q "listener 2.399.0 installed" out.log && grep -q "^exit 100" state/listener.log'
+check "registration survived the update"           '[ "$(grep -c "^configure" state/listener.log)" = 1 ]'
+
+echo "== 10d. GitHub pushes an update"
+setup_registered pushed; touch -d "2 days ago" base/state/golden.stamp; serve 60 'grep -q "^run 2.399.0" state/listener.log'
+check "refreshed between jobs, no job lost"        'grep -q "^run 2.399.0" state/listener.log && ! grep "^exit" state/listener.log | grep -qv "exit 100"'
+
+echo "== 10e. new version whose worker does not take jobs from the shim"
+setup_registered newpipe; rm base/state/golden.stamp; serve 30 'grep -q "ready" out.log'
+check "new image rejected, current one kept"       'grep -q "golden refresh failed, keeping the current image.*does not accept jobs from worker-shim" out.log && [ -e state/vm-runner-golden ] && grep -q "VM ci-slot-1 ready" out.log'
+
+setup_registered noonce; rm base/state/golden.stamp; serve 30 'grep -q "ready" out.log'
+check "same for a listener without --once"         'grep -q "golden refresh failed, keeping the current image.*has no --once option" out.log && grep -q "VM ci-slot-1 ready" out.log'
+
+echo "== 10f. listener that no longer starts the shim"
+setup_registered bypass; serve 20 'grep -q "backing off" out.log'
+check "taken offline instead of failing every job" 'grep -q "without starting worker-shim" out.log && [ "$(grep -c "Running job" out.log)" = 1 ]'
+
+echo "== 10g. pinned version, missing registration"
+setup_registered job '"runner_version": "2.397.0"' new; rm base/state/golden.stamp
+timeout 10 python3 $SLOT --config config.json --slot 1 > out.log 2>&1; rc=$?
+check "unregistered slot is a clear fatal error"   '[ $rc = 1 ] && grep -q "not registered, run --register first" out.log'
+timeout 30 python3 $SLOT --config config.json --build-golden > out.log 2>&1
+check "pinned version passed to the image build"   'grep -q "chars) 2.397.0$" state/tart.log'
 
 echo; echo "RESULT runner-slot: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

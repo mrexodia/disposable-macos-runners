@@ -11,5 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck setup.sh uninstall.sh bin/run-headless
+      - run: python3 -m py_compile bin/runner-slot bin/worker-shim
       - run: docker build -t studio-ci-tests -f tests/Dockerfile .
       - run: docker run --rm --privileged studio-ci-tests

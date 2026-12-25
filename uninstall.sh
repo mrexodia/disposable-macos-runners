@@ -14,9 +14,10 @@ for n in 1 2; do
 done
 
 cat <<EOF
-The runners are stopped and their registrations removed. Still on this Mac:
+The runners are stopped. Remove studio-1 and studio-2 on GitHub under Settings,
+Actions, Runners if they are still listed. Still on this Mac:
   - the account and its images:  sudo sysadminctl -deleteUser $CI_USER
   - Tart:                        brew uninstall tart softnet
   - power settings:              sudo pmset -a sleep 1
-Revoke the GitHub token as well.
+If you installed with --api-token, revoke that token as well.
 EOF

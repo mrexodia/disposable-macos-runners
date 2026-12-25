@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""runner-slot: keep one disposable macOS VM registered as a single-use GitHub
-Actions runner, with a network that only reaches the internet through vmgate.
+"""runner-slot: run every GitHub Actions job of one runner in a disposable macOS VM
+whose network only reaches the internet through vmgate.
+
+With auth type "registered" the runner is registered once and its listener stays on
+this Mac. With "pat" or "app" every VM is registered as its own single-use runner.
 
 Modes
   runner-slot --config C --slot N            run the lifecycle loop for slot N
   runner-slot --config C --selftest          boot one VM through the gateway, check it, destroy it
   runner-slot --config C --build-golden      build or refresh the golden image (runner updated)
               [--from-upstream]              ... starting from the upstream image instead of the current golden
-  runner-slot --config C --slot N --register register slot N once, registration token on stdin (auth type "registered")
+  runner-slot --config C --slot N --register FILE
+                                             register slot N with the registration token in FILE
 
 Python 3.7+, standard library only.
 """
@@ -32,8 +36,12 @@ import urllib.request
 API_VERSION = "2022-11-28"
 RUNNER_UPDATE = r'''
 cd "$HOME"
-url=$(curl -fsS https://api.github.com/repos/actions/runner/releases/latest \
-      | jq --raw-output '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+.tar.gz")) | .browser_download_url')
+if [ -n "$1" ]; then
+  url=https://github.com/actions/runner/releases/download/v$1/actions-runner-osx-arm64-$1.tar.gz
+else
+  url=$(curl -fsS https://api.github.com/repos/actions/runner/releases/latest \
+        | jq --raw-output '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+.tar.gz")) | .browser_download_url')
+fi
 rm -rf actions-runner.new && mkdir actions-runner.new
 curl -fsSL "$url" | tar xz -C actions-runner.new
 if [ -f actions-runner/.setup_info ]; then cp actions-runner/.setup_info actions-runner.new/; fi
@@ -340,9 +348,16 @@ class Slot:
             self.start_vm(nxt, gateway=False, label="golden")
             self.wait_for_agent(nxt)
             # zsh -l provides the login PATH (Homebrew); bash runs the script with strict error handling.
-            p = self.run([self.tart, "exec", nxt, "/bin/zsh", "-lc", 'exec /bin/bash -euo pipefail -c "$1"',
-                          "runner-slot", RUNNER_UPDATE], timeout=900)
+            p = self.run([self.tart, "exec", nxt, "/bin/zsh", "-lc", 'exec /bin/bash -euo pipefail -c "$1" runner-slot "$2"',
+                          "runner-slot", RUNNER_UPDATE, self.cfg.get("runner_version", "")], timeout=900)
             self.log("runner version in golden image: %s" % p.stdout.strip().splitlines()[-1])
+            self.check_image(nxt)
+            # `tart stop` cuts the power, and files macOS has not written to disk yet are lost.
+            self.quietly([self.tart, "exec", nxt, "/bin/bash", "-c", "sudo -n /sbin/shutdown -h now"])
+            try:
+                self.vmproc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("the new image did not shut down cleanly")
         finally:
             self.quietly([self.tart, "stop", nxt, "--timeout", "30"], timeout=90)
             self.reap(self.vmproc, grace=60)
@@ -356,6 +371,9 @@ class Slot:
             with open(self.stamp(), "w") as f:
                 f.write(now() + "\n")
         self.log("golden image ready")
+
+    def check_image(self, name):
+        """Raise if the new image in VM `name` must not replace the current one."""
 
     # -- one job ------------------------------------------------------------
 
@@ -541,26 +559,54 @@ SANDBOX = r'''(version 1)
 (deny process-exec* (subpath "%(root)s"))
 (allow process-exec* (literal "%(root)s/bin/Runner.Listener") (literal "%(root)s/bin/Runner.Worker"))
 '''
+VERSION_RETIRED = 7  # listener exit code, see ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE
 GUEST_WORKER = ('cd "$HOME/actions-runner" && exec ./bin/Runner.Worker spawnclient 3 4 '
                 '3<&0 4> >(exec cat >/dev/null 2>&1) </dev/null')
 
 
 class RegisteredSlot(Slot):
-    """A runner registered once. GitHub's Runner.Listener stays on this Mac and holds the
+    """A runner registered once. GitHub's Runner.Listener runs on this Mac and holds the
     registration; every job goes to GitHub's Runner.Worker in a fresh VM through worker-shim.
+    The listener is started for one job at a time, once a VM is ready for it.
 
     The listener runs in a sandbox that cannot modify its own program files, so a runner
-    update can never put a real worker, and with it a job, on this Mac."""
+    update can never put a real worker, and with it a job, on this Mac. Updates arrive
+    through the golden image instead, and the listener is copied from there."""
 
     def __init__(self, cfg, slot):
         super().__init__(cfg, slot)
         self.root = os.path.realpath(os.path.join(self.base, "listener", self.tag))
-        os.makedirs(self.root, mode=0o700, exist_ok=True)
         self.sockpath = os.path.join(self.statedir, self.tag + ".sock")
         self.listener = self.server = self.job = None
 
     def sweep_stale_runners(self):
         pass  # the registration is permanent
+
+    # -- runner updates -----------------------------------------------------
+
+    def check_image(self, name):
+        """The listener must still know --once, and the worker must still read jobs from the
+        descriptors it is given. An empty message is enough to tell: it is refused by name."""
+        p = self.run([self.tart, "exec", name, "/bin/zsh", "-lc",
+                      'cd "$HOME/actions-runner" && ./bin/Runner.Listener run --once </dev/null'], check=False)
+        if "Unrecognized" in p.stdout:  # it is not configured here, so it stops at once either way
+            raise RuntimeError("this runner version has no --once option")
+        p = subprocess.run(self.worker_argv(name), input=bytes(8), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        if b"NewJobRequest" not in p.stdout:
+            raise RuntimeError("this runner version does not accept jobs from worker-shim: %s"
+                               % p.stdout.decode(errors="replace").strip()[-300:])
+        self.run([self.tart, "exec", name, "/bin/zsh", "-lc", 'rm -rf "$HOME/actions-runner/_diag"'])
+
+    def request_refresh(self):
+        """Refresh the golden image before the next VM, unless that was done within a day."""
+        try:
+            if time.time() - os.path.getmtime(self.stamp()) > 86400:
+                os.remove(self.stamp())
+        except FileNotFoundError:
+            pass
+
+    def worker_argv(self, name):
+        return [self.tart, "exec", "-i", name, "/bin/zsh", "-lc", 'exec /bin/bash -c "$1"', "runner-slot", GUEST_WORKER]
 
     # -- listener -----------------------------------------------------------
 
@@ -574,9 +620,7 @@ class RegisteredSlot(Slot):
                     return
         except OSError:
             pass
-        if self.job_waiting():
-            return  # do not drop a job for an update, the next VM will do
-        self.stop_listener()
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
         new, cur = os.path.join(self.root, "new"), os.path.join(self.root, "bin")
         shutil.rmtree(new, ignore_errors=True)
         os.mkdir(new)
@@ -611,27 +655,34 @@ class RegisteredSlot(Slot):
             if f.startswith((".runner", ".credentials")):
                 os.remove(os.path.join(self.root, f))
         url = "https://github.com/" + self.cfg["owner"] + ("" if self.cfg["scope"] == "org" else "/" + self.cfg["repo"])
-        subprocess.run([os.path.join(self.root, "bin", "Runner.Listener"), "configure", "--unattended", "--replace",
-                        "--disableupdate", "--url", url, "--labels", ",".join(self.cfg["labels"]), "--work", "_work",
-                        "--name", "%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot)],
-                       cwd=self.root, env=dict(os.environ, ACTIONS_RUNNER_INPUT_TOKEN=token), check=True)
+        argv = [os.path.join(self.root, "bin", "Runner.Listener"), "configure", "--unattended", "--replace",
+                "--disableupdate", "--url", url, "--labels", ",".join(self.cfg["labels"]), "--work", "_work",
+                "--name", "%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot)]
+        if self.cfg.get("runner_group"):
+            argv += ["--runnergroup", self.cfg["runner_group"]]
+        code = subprocess.run(argv, cwd=self.root, env=dict(os.environ, ACTIONS_RUNNER_INPUT_TOKEN=token)).returncode
+        if code != 0:
+            sys.exit("registration failed (code %d)" % code)
 
     def start_listener(self):
-        if self.listener is not None and self.listener.poll() is None:
-            return
         profile = os.path.join(self.statedir, self.tag + ".sb")
         with open(profile, "w") as f:
             f.write(SANDBOX % {"root": self.root})
         self.listener = subprocess.Popen(
-            ["/usr/bin/sandbox-exec", "-f", profile, os.path.join(self.root, "bin", "Runner.Listener"), "run"],
-            cwd=self.root, env=dict(os.environ, STUDIO_CI_SOCKET=self.sockpath),
+            ["/usr/bin/sandbox-exec", "-f", profile, os.path.join(self.root, "bin", "Runner.Listener"), "run", "--once"],
+            cwd=self.root, env=dict(os.environ, STUDIO_CI_SOCKET=self.sockpath,
+                                    ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE="1"),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
         threading.Thread(target=self.watch_listener_output, args=(self.listener,), daemon=True).start()
 
     def watch_listener_output(self, proc):
         for line in proc.stdout:
-            if line.strip():
-                self.log("listener: " + line.rstrip())
+            if not line.strip():
+                continue
+            self.log("listener: " + line.rstrip())
+            if "Runner update process finished" in line:
+                self.log("GitHub asks for a newer runner, refreshing the golden image before the next VM")
+                self.request_refresh()
 
     def stop_listener(self):
         if self.listener is None:
@@ -647,52 +698,48 @@ class RegisteredSlot(Slot):
 
     # -- one job ------------------------------------------------------------
 
-    def job_waiting(self):
-        return self.server is not None and bool(select.select([self.server], [], [], 0)[0])
-
-    def check_health(self):
+    def check_vm(self):
         self.check_stop()
         if self.vmproc.poll() is not None:
             raise RuntimeError("VM stopped on its own")
         if self.gate.poll() is not None:
             raise RuntimeError("vmgate exited, VM has no network")
 
-    def cycle(self):
-        try:
-            self._cycle()
-        except Stop:
-            raise
-        except Exception:
-            # Without a VM, leave new jobs to other runners. A job already accepted keeps waiting.
-            if self.job is None and not self.job_waiting():
-                self.stop_listener()
-            raise
+    def check_listener(self):
+        """Only for the time before a job: the listener has no other reason to exit."""
+        code = self.listener.poll()
+        if code == VERSION_RETIRED:
+            self.request_refresh()
+            raise RuntimeError("GitHub no longer accepts this runner version, refreshing the golden image")
+        if code == 0:
+            raise RuntimeError("the listener ended a job without starting worker-shim; if this repeats, this runner "
+                               "version launches workers differently, see runner_version in the README")
+        if code is not None:
+            raise RuntimeError("listener exited with code %s" % code)
 
-    def _cycle(self):
+    def cycle(self):
         self.prepare_vm()
         self.sync_listener()
+        with open(os.path.join(self.root, ".runner"), "rb") as f:  # settings only, the credentials stay here
+            subprocess.run([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'cat > "$HOME/actions-runner/.runner"'],
+                           stdin=f, check=True, timeout=30)
         self.start_listener()
         self.log("VM %s ready" % self.vm)
         ready = time.time()
         idle_limit = float(self.cfg.get("idle_recycle_minutes", 720)) * 60
         while not select.select([self.server], [], [], 2)[0]:
-            self.check_health()
-            if self.listener.poll() is not None:
-                raise RuntimeError("listener exited with code %s" % self.listener.returncode)
+            self.check_vm()
+            self.check_listener()
             if idle_limit > 0 and time.time() - ready > idle_limit:
                 self.log("no job for %.0f min, recycling the VM" % (idle_limit / 60))
                 return
         self.job, _ = self.server.accept()
-        with open(os.path.join(self.root, ".runner"), "rb") as f:  # settings only, the credentials stay here
-            subprocess.run([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'cat > "$HOME/actions-runner/.runner"'],
-                           stdin=f, check=True, timeout=30)
-        self.job.sendall(json.dumps([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'exec /bin/bash -c "$1"',
-                                     "runner-slot", GUEST_WORKER]).encode() + b"\n")
+        self.job.sendall(json.dumps(self.worker_argv(self.vm)).encode() + b"\n")
         started = time.time()
         self.log("job started in VM %s" % self.vm)
         job_limit = float(self.cfg.get("max_job_minutes", 360)) * 60
         while not select.select([self.job], [], [], 1)[0]:  # readable means the shim is gone
-            self.check_health()
+            self.check_vm()
             if job_limit > 0 and time.time() - started > job_limit:
                 self.log("job exceeded %.0f min, destroying the VM" % (job_limit / 60))
                 return
@@ -703,6 +750,9 @@ class RegisteredSlot(Slot):
         if self.job is not None:
             self.job.close()
             self.job = None
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.listener.wait(timeout=60)  # it reports the result, then exits
+        self.stop_listener()
 
     def loop(self):
         if not os.path.exists(os.path.join(self.root, ".runner")):
@@ -712,10 +762,7 @@ class RegisteredSlot(Slot):
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(self.sockpath)
         self.server.listen(1)
-        try:
-            super().loop()
-        finally:
-            self.stop_listener()
+        super().loop()
 
 
 def main():
@@ -725,14 +772,14 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--build-golden", action="store_true")
     ap.add_argument("--from-upstream", action="store_true")
-    ap.add_argument("--register", action="store_true")
+    ap.add_argument("--register", metavar="FILE")
     args = ap.parse_args()
     with open(os.path.expanduser(args.config)) as f:
         cfg = json.load(f)
     registered = cfg["auth"]["type"] == "registered"
     if args.register and not registered:
         sys.exit('--register needs "auth": {"type": "registered"} in the config')
-    kind = RegisteredSlot if registered and not (args.selftest or args.build_golden) else Slot
+    kind = RegisteredSlot if registered else Slot
     slot = kind(cfg, "selftest" if args.selftest else ("golden" if args.build_golden else args.slot))
 
     def on_signal(_signum, _frame):
@@ -747,7 +794,8 @@ def main():
         slot.build_golden(from_upstream=args.from_upstream, force=True)
         return
     if args.register:
-        slot.register(sys.stdin.readline().strip())
+        with open(args.register) as f:
+            slot.register(f.read().strip())
         return
     slot.loop()
 

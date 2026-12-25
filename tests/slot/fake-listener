@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Stand-in for GitHub's Runner.Listener: registers, then sends jobs to bin/Runner.Worker
+over a pipe in the real framing (int32 type, int32 byte count, UTF-16 body)."""
+import hashlib, os, signal, struct, subprocess, sys, time
+S = os.environ["FAKE_STATE"]; scenario = os.environ.get("FAKE_SCENARIO", "job")
+NEW_JOB, CANCEL = 1, 2
+def say(msg): print(msg, flush=True)
+def log(msg):
+    with open(os.path.join(S, "listener.log"), "a") as f: f.write(msg + "\n")
+if sys.argv[1] == "configure":
+    log("configure %s" % " ".join(sys.argv[2:]))
+    if os.environ["ACTIONS_RUNNER_INPUT_TOKEN"] != "REGTOKEN": sys.exit(1)
+    open(".runner", "w").write('{"agentName": "studio-1"}'); open(".credentials", "w").write("SECRET-CREDENTIALS")
+    sys.exit(0)
+assert sys.argv[1:] == ["run", "--once"]
+def on_int(*a): say("Exiting..."); os._exit(0)
+signal.signal(signal.SIGINT, on_int)
+version = open("version").read().strip()
+log("run %s" % version)
+if scenario == "retired" and version == "2.398.0":
+    say("An error occured: Runner version v2.398.0 is deprecated and cannot receive messages.")
+    sys.exit(7 if os.environ.get("ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE") == "1" else 1)
+say("Listening for Jobs")
+if scenario == "pushed" and version == "2.398.0":
+    say("Runner update in progress, do not shutdown runner."); say("Runner update failed: Access denied"); say("Runner update process finished.")
+if scenario == "idle": time.sleep(600)
+def message(kind, body):
+    raw = body.encode("utf-16-le"); return struct.pack("<ii", kind, len(raw)) + raw
+say("Running job: build")
+if scenario == "bypass":
+    say("Job build completed with result: Failed"); sys.exit(0)
+r, w = os.pipe(); r2, w2 = os.pipe()
+p = subprocess.Popen(["bin/Runner.Worker", "spawnclient", str(r), str(w2)], pass_fds=[r, w2])
+os.close(r); os.close(w2)
+body = "job \u2713 " + "x" * 200000
+log("sent %s" % hashlib.sha256(body.encode()).hexdigest())
+os.write(w, message(NEW_JOB, body)[:5]); time.sleep(0.1)
+with os.fdopen(w, "wb") as pipe:
+    pipe.write(message(NEW_JOB, body)[5:]); pipe.flush()
+    if scenario == "cancel": time.sleep(3); pipe.write(message(CANCEL, "")); pipe.flush()
+    code = p.wait()
+os.close(r2)
+time.sleep(2)  # reporting the result to GitHub
+log("exit %d" % code)
+say("Job build completed with result: %s" % {100: "Succeeded", 103: "Canceled"}.get(code, "Failed"))

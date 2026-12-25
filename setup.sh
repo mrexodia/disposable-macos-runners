@@ -6,30 +6,38 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: sudo ./setup.sh (--repo OWNER/NAME | --org OWNER [--runner-group ID]) [options]
+Usage: sudo ./setup.sh (--repo OWNER/NAME | --org OWNER [--runner-group NAME]) [options]
 
   --repo OWNER/NAME     register runners on one repository
   --org OWNER           register runners on an organization
-  --runner-group ID     organization runner group (default 1)
+  --runner-group NAME   organization runner group (with --api-token: its numeric ID)
+  --name PREFIX         runners are called PREFIX-1 and PREFIX-2 (default studio);
+                        choose another one for every further Mac
   --user NAME           non-admin account that runs everything (default ci)
   --image REF           upstream VM image (default: the macos-runner tag for this macOS)
   --slots N             VMs to keep running, 1 or 2 (default 2; macOS allows no more)
   --cpu N, --memory MB  size of each VM (default: an even share of this Mac)
   --dns IP:PORT         resolver reached through the proxy (default 1.1.1.1:53)
+  --api-token           use a fine-grained token and register every VM as its own
+                        single-use runner, instead of registering this Mac once
+  --register-again      ask for a new registration token even if already registered
   --prepare-only        stop before the image download and the services
 
 The GitHub token and the SOCKS5 proxy URL are asked for, never taken as arguments.
-The scope, image, size, DNS and proxy only apply when config.json does not exist yet.
+All settings except --slots only apply when config.json does not exist yet.
 EOF
 }
 
 die()  { echo "error: $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
 
-SCOPE='' OWNER='' REPO='' GROUP=1 CI_USER=ci IMAGE='' SLOTS=2 CPU='' MEMORY='' DNS=1.1.1.1:53 PREPARE_ONLY=''
+SCOPE='' OWNER='' REPO='' GROUP='' NAME=studio CI_USER=ci IMAGE='' SLOTS=2 CPU='' MEMORY='' DNS=1.1.1.1:53
+PREPARE_ONLY='' API_TOKEN='' AGAIN=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --prepare-only) PREPARE_ONLY=1; shift; continue ;;
+    --api-token) API_TOKEN=1; shift; continue ;;
+    --register-again) AGAIN=1; shift; continue ;;
     -h|--help) usage; exit 0 ;;
     --*) [ $# -ge 2 ] || die "$1 needs a value" ;;
   esac
@@ -38,6 +46,7 @@ while [ $# -gt 0 ]; do
             case "$2" in */*/*|/*|*/) die "--repo takes OWNER/NAME" ;; */*) ;; *) die "--repo takes OWNER/NAME" ;; esac ;;
     --org) SCOPE=org; OWNER=$2 ;;
     --runner-group) GROUP=$2 ;;
+    --name) NAME=$2 ;;
     --user) CI_USER=$2 ;;
     --image) IMAGE=$2 ;;
     --slots) SLOTS=$2 ;;
@@ -58,6 +67,8 @@ ADMIN=${SUDO_USER:-}
 [ -n "$ADMIN" ] && [ "$ADMIN" != root ] || die "run with sudo from the administrator account that owns Homebrew"
 case "$SLOTS" in 1|2) ;; *) die "--slots must be 1 or 2" ;; esac
 case "$CI_USER" in ''|*[!a-z0-9_-]*) die "--user must be a short account name" ;; esac
+case "$NAME" in ''|*[!A-Za-z0-9_-]*) die "--name may only contain letters, digits, - and _" ;; esac
+if [ -n "$API_TOKEN" ]; then case "$GROUP" in *[!0-9]*) die "with --api-token, --runner-group takes the numeric ID" ;; esac; fi
 MACOS=$(sw_vers -productVersion | cut -d. -f1)
 [ "$MACOS" -ge 15 ] || die "macOS 15 or later is required"
 BREW=/opt/homebrew/bin/brew
@@ -102,7 +113,7 @@ as_ci mkdir -p "$BASE/bin" "$BASE/src" "$BASE/logs" "$BASE/state"
 rm -rf "$BASE/src/vmgate"
 cp -R "$SRC/vmgate" "$BASE/src/vmgate"
 chown -R "$CI_USER" "$BASE/src/vmgate"
-install -o "$CI_USER" -m 755 "$SRC/bin/runner-slot" "$SRC/bin/run-headless" "$BASE/bin/"
+install -o "$CI_USER" -m 755 "$SRC/bin/runner-slot" "$SRC/bin/worker-shim" "$SRC/bin/run-headless" "$BASE/bin/"
 as_ci go build -C "$BASE/src/vmgate" -o "$BASE/bin/vmgate" .
 
 sed -e "s#__HOME__#$HOME_DIR#g" -e "s#__USER__#$CI_USER#g" "$SRC/launchd/local.studio-ci.slot.plist.template" \
@@ -166,14 +177,20 @@ if [ ! -e "$BASE/config.json" ]; then
   case "$PROXY" in socks5://*) ;; *) die "the proxy URL must start with socks5://" ;; esac
   (umask 077
    PROXY=$PROXY SCOPE=$SCOPE OWNER=$OWNER REPO=$REPO GROUP=$GROUP IMAGE=$IMAGE CPU=$CPU MEMORY=$MEMORY DNS=$DNS \
+   NAME=$NAME API_TOKEN=$API_TOKEN \
      /usr/bin/python3 - "$SRC/config.example.json" "$BASE/config.json" <<'EOF'
 import json, os, sys
 e = os.environ
 with open(sys.argv[1]) as f:
     c = json.load(f)
-c.update(scope=e["SCOPE"], owner=e["OWNER"], repo=e["REPO"], runner_group_id=int(e["GROUP"]),
+c.update(scope=e["SCOPE"], owner=e["OWNER"], repo=e["REPO"], name_prefix=e["NAME"],
          proxy={"url": e["PROXY"]}, dns_upstream=e["DNS"], upstream_image=e["IMAGE"],
          vm_cpu=int(e["CPU"]), vm_memory_mb=int(e["MEMORY"]))
+if e["API_TOKEN"]:
+    c["auth"] = {"type": "pat", "token_path": "~/studio-ci/github-token"}
+    c["runner_group_id"] = int(e["GROUP"] or 1)
+elif e["GROUP"]:
+    c["runner_group"] = e["GROUP"]
 with open(sys.argv[2], "w") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
@@ -190,6 +207,9 @@ if grep '"token_path"' "$BASE/config.json" >/dev/null && [ ! -e "$BASE/github-to
   unset TOKEN
   chown "$CI_USER" "$BASE/github-token"
 fi
+
+setting() { /usr/bin/python3 -c 'import json, sys; print(eval(sys.argv[2], {"c": json.load(open(sys.argv[1]))}))' "$BASE/config.json" "$1"; }
+AUTH=$(setting 'c["auth"]["type"]')
 
 if [ -n "$PREPARE_ONLY" ]; then
   echo; echo "Prepared. Run this again without --prepare-only to build the image and start the runners."
@@ -215,6 +235,30 @@ fi
 step "Testing a VM behind the gateway"
 # shellcheck disable=SC2086
 run_once $RUNNER_SLOT --selftest || die "the self-test failed; see $BASE/logs and the README's troubleshooting table"
+
+# Asked for last: a registration token expires after an hour, the image download can take longer.
+if [ "$AUTH" = registered ]; then
+  TOKEN_FILE=$BASE/state/registration-token
+  trap 'rm -f "$TOKEN_FILE"' EXIT
+  for n in $(seq "$SLOTS"); do
+    [ -n "$AGAIN" ] || [ ! -e "$BASE/listener/slot-$n/.runner" ] || continue
+    step "Registering slot $n with GitHub"
+    if [ ! -e "$TOKEN_FILE" ]; then
+      echo "Open $(setting '"https://github.com/" + ("organizations/" + c["owner"] if c["scope"] == "org" else c["owner"] + "/" + c["repo"]) + "/settings/actions/runners/new"')"
+      echo "and copy the token at the end of the ./config.sh line. Do not run the commands on that page."
+      read -r -s -p "Registration token: " TOKEN; echo
+      TOKEN=${TOKEN##*--token }; TOKEN=${TOKEN%% *}
+      [ -n "$TOKEN" ] || die "no token given"
+      (umask 077; printf '%s\n' "$TOKEN" > "$TOKEN_FILE")
+      unset TOKEN
+      chown "$CI_USER" "$TOKEN_FILE"
+    fi
+    # shellcheck disable=SC2086
+    run_once $RUNNER_SLOT --slot "$n" --register "$TOKEN_FILE" ||
+      die "registration failed; the token may have expired. Run this again with a new one."
+  done
+  rm -f "$TOKEN_FILE"
+fi
 
 step "Starting $SLOTS slot(s)"
 rm -f /Library/LaunchDaemons/$LABEL.slot[12].plist

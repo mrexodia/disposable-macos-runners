@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stand-in for the tart CLI, enough to exercise runner-slot's control flow."""
-import os, signal, socket, sys, time
+import hashlib, os, signal, socket, struct, subprocess, sys, time
 S = os.environ["FAKE_STATE"]; scenario = os.environ.get("FAKE_SCENARIO", "job")
 def log(msg):
     with open(os.path.join(S, "tart.log"), "a") as f: f.write(msg + "\n")
@@ -50,6 +50,7 @@ elif cmd == "run":
 elif cmd == "ip":
     print("192.168.127.2")
 elif cmd == "exec":
+    if args[0] == "-i": args = args[1:]
     name, rest = args[0], args[1:]
     if not running(name): sys.exit("VM is not running")
     booted = time.time() - float(open(vmfile(name) + ".boot").read())
@@ -64,6 +65,26 @@ elif cmd == "exec":
         time.sleep(1.5); print("2026-12-24 11:00:05Z: Running job: build", flush=True)
         if scenario == "longjob": time.sleep(600)
         time.sleep(1.5); print("2026-12-24 11:03:00Z: Job build completed with result: Succeeded", flush=True)
+    elif "Runner.Listener run --once" in text:
+        if scenario == "noonce": print("Unrecognized command-line input arguments for command run: 'once'.")
+        sys.exit("An error occurred: Not configured.")
+    elif "Runner.Listener" in text:
+        f = os.path.join(S, "runner-version"); print(open(f).read() if os.path.exists(f) else "2.398.0")
+    elif "tar -C" in text:
+        sys.exit(subprocess.call(["tar", "-C", os.path.join(S, "dist"), "-cf", "-", "bin"]))
+    elif "cat > " in text:
+        open(os.path.join(S, "guest.runner"), "wb").write(sys.stdin.buffer.read())
+    elif "Runner.Worker spawnclient" in text:
+        def message():
+            kind, size = struct.unpack("<ii", sys.stdin.buffer.read(8)); return kind, sys.stdin.buffer.read(size)
+        kind, body = message()
+        if scenario == "newpipe": sys.exit("Unhandled exception: unknown arguments")
+        if kind != 1: sys.exit("MessageType does not equal expected value. Expected 'NewJobRequest'. Actual '%d'." % kind)
+        log("worker got %s" % hashlib.sha256(body.decode("utf-16-le").encode()).hexdigest())
+        if scenario == "cancel": kind, _ = message(); log("worker got message type %d" % kind); sys.exit(103)
+        time.sleep(1); sys.exit(100)
+    elif "shutdown" in text:
+        if scenario != "noshutdown": os.kill(int(open(pidfile(name)).read()), signal.SIGTERM)
     elif "exec /bin/bash" in text:
         if scenario == "badbuild": sys.exit("curl: (6) Could not resolve host")
-        print("2.399.0")
+        open(os.path.join(S, "runner-version"), "w").write("2.399.0"); print("2.399.0")

@@ -5,8 +5,8 @@ The listener starts one worker per job and sends it the job, and possibly a
 cancellation, over a pipe. This passes that pipe to the real worker in the slot's VM
 and returns its exit code. It does not interpret the messages.
 
-The slot process owns the VM. It answers on a Unix socket once the VM is ready, and
-destroys the VM when this process exits, however that happens.
+The slot process owns the VM. It answers on a Unix socket with the command that runs the
+worker there, and destroys the VM when this process exits, however that happens.
 """
 import json
 import os
@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 
-VM_WAIT_SECONDS = 900
+SLOT_WAIT_SECONDS = 60
 
 
 def main():
@@ -37,11 +37,11 @@ def main():
     threading.Thread(target=drain, daemon=True).start()
 
     slot = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    slot.settimeout(VM_WAIT_SECONDS)
+    slot.settimeout(SLOT_WAIT_SECONDS)
     slot.connect(os.environ["STUDIO_CI_SOCKET"])
     line = slot.makefile("r").readline()
     if not line:
-        sys.exit("worker-shim: the slot closed the connection before a VM was ready")
+        sys.exit("worker-shim: the slot is shutting down")
     worker = subprocess.Popen(json.loads(line), stdin=subprocess.PIPE)
 
     def feed():
