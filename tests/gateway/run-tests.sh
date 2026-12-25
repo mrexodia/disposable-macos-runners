@@ -116,7 +116,7 @@ python3 -c "print('   download rate: %.0f Mbit/s (Python relay in the test harne
 $G nc -N 93.184.216.34 9000 < www/big.bin; sleep 0.5
 check "200 MiB upload arrives intact" '[ "$(sha256sum /tmp/up.bin | cut -c1-16)" = "$(sha256sum www/big.bin | cut -c1-16)" ]'
 check "half-close: reply still arrives after the guest stops sending" '[ "$($G python3 halfclose-client.py 93.184.216.34 9001)" = "got 300000 bytes after your FIN" ]'
-okc=0; for i in $(seq 100); do ( $G curl -s --max-time 20 http://example.test/hello.txt | grep -q hello && echo y ) & done > /tmp/par.txt; wait $(jobs -p | tail -100) 2>/dev/null
+pids=(); for i in $(seq 100); do ( $G curl -s --max-time 20 http://example.test/hello.txt | grep -q hello && echo y ) & pids+=($!); done > /tmp/par.txt; wait "${pids[@]}"
 sleep 1; check "100 parallel requests all succeed" '[ "$(grep -c y /tmp/par.txt)" = 100 ]'
 t0=$(date +%s.%N); $G curl -s --max-time 10 http://93.184.216.34:81/ >/dev/null; rc=$?; t1=$(date +%s.%N)
 check "closed remote port fails fast (curl exit $rc)" '[ $rc = 7 ] && python3 -c "import sys; sys.exit(0 if ($t1-$t0) < 3 else 1)"'
