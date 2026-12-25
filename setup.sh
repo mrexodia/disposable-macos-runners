@@ -143,7 +143,7 @@ p["StandardOutPath"] = p["StandardErrorPath"] = log
 with open(out, "wb") as f:
     plistlib.dump(p, f)
 EOF
-  as_ci sh -c ': > "$1"' sh "$log"
+  as_ci cp /dev/null "$log"
   tail -n +1 -f "$log" & tailpid=$!
   launchctl bootstrap system "$plist"
   while :; do
