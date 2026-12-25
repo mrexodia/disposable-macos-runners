@@ -150,3 +150,7 @@ macOS only starts a VM when the account has an unlocked login keychain. The inst
 docker build -t studio-ci-tests -f tests/Dockerfile .
 docker run --rm --privileged studio-ci-tests
 ```
+
+## License
+
+[Boost Software License 1.0](LICENSE)
