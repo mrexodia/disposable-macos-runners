@@ -13,7 +13,8 @@ cleanup() {
   pkill -f tapbridge.py; pkill -x microsocks; pkill -x wireproxy; pkill -x wireguard; pkill -x danted; pkill -x dnsd-bin
   pkill -f "http.server 80"; pkill -f halfclose-server.py; pkill -f accept-close.py; pkill -f "nc -l"
   sleep 0.3
-  ip netns del guest 2>/dev/null; ip link del wgsrv 2>/dev/null
+  pkill -x openssl; ip link del m0 2>/dev/null  # deleting only the namespace removes it later, in the background
+  ip netns del guest 2>/dev/null; ip netns del wan 2>/dev/null; ip link del wgsrv 2>/dev/null
   ip addr del 93.184.216.34/32 dev lo 2>/dev/null; ip addr del 1.1.1.1/32 dev lo 2>/dev/null
 }
 trap cleanup EXIT
@@ -25,6 +26,16 @@ ip addr add 93.184.216.34/32 dev lo; ip addr add 1.1.1.1/32 dev lo
 for i in $(seq 100); do nc -z 93.184.216.34 80 && break; sleep 0.2; done
 python3 halfclose-server.py 93.184.216.34 9001 &
 python3 accept-close.py 93.184.216.34 443 &
+
+# vpn.test sits behind a link that silently drops packets over 1420 bytes on the way in, like a VPN
+# tunnel whose "packet too big" messages get lost. Without offloads the server sends real 1500-byte packets.
+ip netns add wan; ip link add m0 type veth peer name w0 netns wan
+ip addr add 93.184.216.41/30 dev m0; ip link set m0 mtu 1420 up
+ip -n wan addr add 93.184.216.42/30 dev w0; ip -n wan link set w0 up
+ip netns exec wan ethtool -K w0 tso off gso off >/dev/null
+openssl req -x509 -newkey rsa:4096 -nodes -keyout wan.key -out wan.pem -days 2 \
+  -subj /CN=vpn.test -addext subjectAltName=DNS:vpn.test 2>/dev/null
+ip netns exec wan openssl s_server -quiet -www -accept 443 -cert wan.pem -key wan.key > wan.log 2>&1 &
 
 if [ "$PROXY_KIND" = wireproxy ]; then
   # WireGuard "VPN server" in this namespace (userspace wireguard-go), wireproxy as the client.
@@ -59,6 +70,8 @@ else
 logoutput: stderr
 internal: 127.0.0.1 port = 1080
 external: lo
+external: m0
+external.rotation: route
 socksmethod: none
 clientmethod: none
 user.unprivileged: nobody
@@ -136,6 +149,21 @@ check "blocked attempts are logged" 'grep -q "tcp BLOCKED 10.9.9.9:80" bridge.lo
 $G dig @8.8.8.8 +notcp +tries=1 +time=2 example.test > /tmp/udp.txt 2>&1
 check "UDP to the outside goes nowhere" '! grep -q "status: NOERROR" /tmp/udp.txt'
 $G ping -c1 -W2 8.8.8.8 > /tmp/ping.txt 2>&1; echo "   ping 8.8.8.8 -> exit $? ($(grep -c "bytes from" /tmp/ping.txt) replies)"
+
+if [ "$PROXY_KIND" != wireproxy ]; then  # its VPN server does not route to other namespaces
+  echo "-- VPN that drops full-size packets"
+  https_check() { CURL_CA_BUNDLE=$PWD/wan.pem python3 https-check.py "$@"; }
+  # Proxy host's card at 1500: it invites segments of 1460 bytes, which do not fit the tunnel.
+  ip route add 93.184.216.42/32 dev m0 advmss 1460
+  out=$(https_check vpn.test); echo "   $out"
+  check "runner self-test blames the packet size" 'echo "$out" | grep -q "^connected to vpn.test, but .* full-size packets"'
+  # Card at 1420: same link, but now the server is asked for segments that fit.
+  ip route del 93.184.216.42/32 dev m0
+  out=$(https_check vpn.test)
+  check "runner self-test passes once the proxy host's MTU fits" '[ -z "$out" ]'
+  out=$(https_check missing.test); echo "   $out"
+  check "other HTTPS failures do not blame the packet size" 'echo "$out" | grep -q "^missing.test: " && ! echo "$out" | grep -q full-size'
+fi
 
 echo "-- lifecycle"
 GATE=$(pgrep -x vmgate)

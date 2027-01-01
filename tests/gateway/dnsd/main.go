@@ -19,6 +19,8 @@ func main() {
 		switch {
 		case q.Qtype == dns.TypeA && (q.Name == "example.test." || q.Name == "github.com."):
 			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("93.184.216.34")})
+		case q.Qtype == dns.TypeA && q.Name == "vpn.test.":
+			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("93.184.216.42")})
 		case q.Qtype == dns.TypeA && q.Name == "private.test.":
 			m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("10.9.9.9")})
 		case q.Qtype == dns.TypeTXT && q.Name == "big.test.":

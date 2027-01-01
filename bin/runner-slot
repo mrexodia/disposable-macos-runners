@@ -50,6 +50,29 @@ cd actions-runner && ./config.sh --version
 '''
 
 
+# Needed to receive jobs and report results. Hosted apart from api.github.com, so they can fail on their own.
+ACTIONS_HOSTS = ["%s.actions.githubusercontent.com" % n for n in ("broker", "run", "results-receiver", "pipelines")]
+
+
+def https_problem(guest, hosts):
+    """Make an HTTPS request to each host with guest(command); return what went wrong, or ""."""
+    problems, silent = [], []
+    for host in hosts:
+        # no -f: any HTTP status proves that full-size packets arrive
+        p = guest("curl -sS -m 15 -o /dev/null https://%s/" % host)
+        if p.returncode == 0:
+            continue
+        if p.returncode == 28 and guest("nc -z -w 5 %s 443" % host).returncode == 0:
+            silent.append(host)
+        else:
+            problems.append("%s: %s" % (host, p.stdout.strip()[-200:]))
+    if silent:
+        problems.append("connected to %s, but the TLS reply never arrived. The VPN behind the proxy probably drops "
+                        "full-size packets: lower the MTU of the proxy host's network card to the tunnel's (often 1420), "
+                        "or clamp the TCP segment size on the router" % ", ".join(silent))
+    return "; ".join(problems)
+
+
 class Stop(Exception):
     """Raised when the process was asked to shut down."""
 
@@ -536,6 +559,8 @@ class Slot:
                 check("HTTPS to api.github.com works by name", True)
             except RuntimeError as e:
                 check("HTTPS to api.github.com works by name", False, str(e))
+            problem = https_problem(lambda command: self.guest(command, check=False), ACTIONS_HOSTS)
+            check("HTTPS to the GitHub Actions servers works", not problem, problem)
             egress = self.guest("curl -fsS -m 20 https://api.ipify.org", check=False).stdout.strip()
             check("VM egress address differs from the home address", bool(egress) and egress != home_ip,
                   "vm=%s home=%s" % (egress, home_ip))

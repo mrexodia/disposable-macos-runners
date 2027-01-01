@@ -134,8 +134,8 @@ A new Xcode or macOS needs a new upstream image: `sudo -u ci -H tart delete runn
 | `registration failed` | The registration token is more than an hour old, or belongs to another repository |
 | `listener exited with code 1` again and again | GitHub no longer knows the runner, for example because it was removed in the settings or offline for weeks. Run `setup.sh --register-again`. |
 | `HTTP 403` with `--api-token` | The token has read access only, or does not cover the repository |
-| Jobs hang or fail to start, and the `.net.log` shows `down=0` for `*.actions.githubusercontent.com` | The VPN behind the proxy drops full-size packets. Lower the MTU of the proxy host's network card to the tunnel's (often 1420), or clamp the TCP segment size on the router. |
-| `proxy unreachable`, or the self-test fails on HTTPS | Test the proxy alone: `sudo -u ci -H /Users/ci/studio-ci/bin/vmgate -proxy URL -check github.com -dns 1.1.1.1:53` |
+| The self-test fails on the GitHub Actions servers, or jobs hang or fail to start and the `.net.log` shows `down=0` for `*.actions.githubusercontent.com` | The VPN behind the proxy drops full-size packets. Lower the MTU of the proxy host's network card to the tunnel's (often 1420), or clamp the TCP segment size on the router. |
+| `proxy unreachable`, or the self-test fails on `api.github.com` | Test the proxy alone: `sudo -u ci -H /Users/ci/studio-ci/bin/vmgate -proxy URL -check github.com -dns 1.1.1.1:53` |
 | `tart run exited during boot` | The login keychain is locked, or two VMs are already running. The `.vm.log` next to the job's log has the reason. |
 | `only N GB free` | Free disk space, or lower `min_free_gb` |
 
@@ -144,7 +144,7 @@ macOS only starts a VM when the account has an unlocked login keychain. The inst
 ## Limits
 
 - TCP and DNS only: no UDP, no IPv6, no ping. QUIC falls back to TCP.
-- `microsocks` drops connections that are closed in one direction first, which a few programs rely on. Dante handles them.
+- The official `microsocks` drops connections that are closed in one direction first, which a few programs rely on. [This branch](https://github.com/mrexodia/microsocks/tree/half-close) fixes that. Dante handles them too, but stopped answering in our tests after repeated bursts of 100 connections.
 - With `--api-token`, the one-time runner configuration is visible to other local users of the Mac while a job runs.
 
 ## Tests
