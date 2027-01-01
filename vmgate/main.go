@@ -408,6 +408,13 @@ func buildStack(cfg config, g *gateway) (*tap.Switch, error) {
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
 	moderate := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate)
+	// A forwarder ignores a new connection whose addresses and ports are still
+	// in TIME-WAIT, so a VM that reuses a port would hang for up to a minute.
+	// The state guards against stray packets, and a local socket has none.
+	timeWait := tcpip.TCPTimeWaitTimeoutOption(0)
+	if e := s.SetTransportProtocolOption(tcp.ProtocolNumber, &timeWait); e != nil {
+		return nil, errors.New(e.String())
+	}
 
 	if e := s.CreateNIC(nicID, link); e != nil {
 		return nil, errors.New(e.String())
