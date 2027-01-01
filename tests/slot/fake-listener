@@ -34,9 +34,10 @@ p = subprocess.Popen(["bin/Runner.Worker", "spawnclient", str(r), str(w2)], pass
 os.close(r); os.close(w2)
 body = "job \u2713 " + "x" * 200000
 log("sent %s" % hashlib.sha256(body.encode()).hexdigest())
-os.write(w, message(NEW_JOB, body)[:5]); time.sleep(0.1)
+if scenario == "killed": time.sleep(0.5); p.kill()
+if scenario != "killed": os.write(w, message(NEW_JOB, body)[:5]); time.sleep(0.1)
 with os.fdopen(w, "wb") as pipe:
-    pipe.write(message(NEW_JOB, body)[5:]); pipe.flush()
+    if scenario != "killed": pipe.write(message(NEW_JOB, body)[5:]); pipe.flush()
     if scenario == "cancel": time.sleep(3); pipe.write(message(CANCEL, "")); pipe.flush()
     code = p.wait()
 os.close(r2)

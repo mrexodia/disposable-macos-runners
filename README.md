@@ -2,7 +2,8 @@
 
 Self-hosted GitHub Actions runners for Apple silicon Macs where every job gets a fresh macOS VM, and all of the job's traffic leaves through a SOCKS5 proxy that the job cannot turn off.
 
-- **One VM per job.** Each VM is a copy-on-write clone of a golden image and is deleted after its job. A replacement is usually ready in under a minute.
+- **One VM per job.** Each VM is a copy-on-write clone of a golden image and is deleted after its job.
+- **No VM while idle.** A VM boots when a job arrives, which takes about half a minute. Until then the runner only needs about 100 MB of memory.
 - **Set up like any other runner.** You paste the token from GitHub's "New self-hosted runner" page once. No API token with admin rights is needed.
 - **No route to your network.** The VM's only network card is a socket to `vmgate`, a small userspace gateway on the host. It forwards TCP and DNS through the proxy and refuses private address ranges.
 - **No credentials in the VM.** The runner's registration and the proxy credentials stay on the host. The VM only gets the job itself, including the secrets that job uses.
@@ -29,7 +30,7 @@ GitHub's runner consists of two programs. `Runner.Listener` holds the registrati
 - A SOCKS5 proxy that supports `CONNECT`. For a WireGuard VPN, [wireproxy](https://github.com/windtf/wireproxy) provides one.
 - Permission to register runners on a repository or organization.
 
-macOS runs at most two macOS VMs at a time, so one Mac handles two jobs at once.
+macOS runs at most two macOS VMs at a time, so one Mac handles two jobs at once. With `--slots 1` it handles one.
 
 ## Install
 
@@ -69,7 +70,9 @@ jobs:
     timeout-minutes: 60
 ```
 
-A runner is offline for about half a minute after each job, while its next VM boots. Jobs that arrive in that time stay queued on GitHub.
+A job shows as running on GitHub while its VM boots, for about half a minute. The runner is offline for a few seconds after each job. Jobs that arrive in that time stay queued on GitHub.
+
+Once after every start of the service and every image update, a VM boots without a job. This proves that the image works before the runner accepts anything.
 
 `examples/studio-smoke.yml` is a workflow that shows the job's internet address and checks that its VM is new.
 
@@ -95,7 +98,7 @@ GitHub stops giving jobs to a runner that is [more than 63 days behind](https://
 | If | Then |
 | --- | --- |
 | A new release no longer accepts jobs from `worker-shim`, or drops the listener's `--once` option | The new image is discarded, the current one stays in use, and the build is tried again every six hours |
-| GitHub pushes an update to the listener | A macOS sandbox stops it from replacing its own files. The image is refreshed before the next VM instead |
+| GitHub pushes an update to the listener | A macOS sandbox stops it from replacing its own files. The image is refreshed instead |
 | GitHub retires the installed version | The image is refreshed at once, and the listener returns with the new version |
 | A new listener no longer starts `worker-shim` | One job fails. The runner then waits before it takes another, up to five minutes, so other jobs stay queued |
 
@@ -104,6 +107,8 @@ The pipe between listener and worker is internal to GitHub's runner, so a releas
 ## Single-use registrations instead
 
 `setup.sh --api-token` uses only GitHub's documented API. Every VM registers as its own runner that disappears after one job, and the whole runner is inside the VM. For that the Mac keeps a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with repository permission **Administration, read and write**, or organization permission **Self-hosted runners, read and write**. It is the more powerful credential to lose, and it expires. The token is stored in `/Users/ci/studio-ci/github-token`, which you can overwrite without a restart.
+
+In this mode the runner is inside the VM, so every slot keeps a VM running and its memory in use even without a job.
 
 To switch an existing installation, change `auth` in `config.json` to `{"type": "registered"}` or `{"type": "pat", "token_path": "~/studio-ci/github-token"}` and run `setup.sh` again.
 

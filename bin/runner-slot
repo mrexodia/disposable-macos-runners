@@ -390,24 +390,32 @@ class Slot:
             elif "completed with result:" in line:
                 self.state, self.state_since = "done", time.time()
 
-    def prepare_vm(self):
-        """Boot a fresh VM behind the gateway. Returns the name used for its logs."""
-        name = "%s-%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot, time.strftime("%Y%m%d-%H%M%S"))
+    def check_disk(self):
         free_gb = shutil.disk_usage(os.path.expanduser("~")).free / 1e9
         if free_gb < float(self.cfg.get("min_free_gb", 40)):
             raise RuntimeError("only %.0f GB free on the home volume" % free_gb)
-        if self.golden_is_stale():
-            try:
-                self.build_golden()
-            except Stop:
+
+    def refresh_golden(self):
+        """Rebuild the golden image if it is due. A failed build keeps the current image."""
+        if not self.golden_is_stale():
+            return
+        self.check_disk()
+        try:
+            self.build_golden()
+        except Stop:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if self.run([self.tart, "get", self.golden], check=False).returncode != 0:
                 raise
-            except Exception as e:  # noqa: BLE001
-                if self.run([self.tart, "get", self.golden], check=False).returncode != 0:
-                    raise
-                retry = time.time() - float(self.cfg.get("golden_refresh_days", 7)) * 86400 + 6 * 3600
-                with open(self.stamp(), "a"):
-                    os.utime(self.stamp(), (retry, retry))
-                self.log("golden refresh failed, keeping the current image and retrying in 6 h: %s" % e)
+            retry = time.time() - float(self.cfg.get("golden_refresh_days", 7)) * 86400 + 6 * 3600
+            with open(self.stamp(), "a"):
+                os.utime(self.stamp(), (retry, retry))
+            self.log("golden refresh failed, keeping the current image and retrying in 6 h: %s" % e)
+
+    def prepare_vm(self):
+        """Boot a fresh VM behind the gateway. Returns the name used for its logs."""
+        name = "%s-%s-%s" % (self.cfg.get("name_prefix", "studio"), self.slot, time.strftime("%Y%m%d-%H%M%S"))
+        self.check_disk()
         self.destroy_vm()
         with self.golden_lock(exclusive=False):
             self.run([self.tart, "clone", self.golden, self.vm], timeout=600)
@@ -419,6 +427,7 @@ class Slot:
 
     def cycle(self):
         """One VM, at most one job. Returns normally after a job or a planned recycle."""
+        self.refresh_golden()
         name = self.prepare_vm()
         jit = self.mint(name)
         self.log("runner %s registered (id %s), VM %s up" % (name, self.runner_id, self.vm))
@@ -567,7 +576,11 @@ GUEST_WORKER = ('cd "$HOME/actions-runner" && exec ./bin/Runner.Worker spawnclie
 class RegisteredSlot(Slot):
     """A runner registered once. GitHub's Runner.Listener runs on this Mac and holds the
     registration; every job goes to GitHub's Runner.Worker in a fresh VM through worker-shim.
-    The listener is started for one job at a time, once a VM is ready for it.
+    The listener is started for one job at a time. The VM boots when that job arrives, so an
+    idle slot uses next to no memory.
+
+    A job that has arrived cannot be handed back. So before the listener goes online, a VM of
+    the current image must have booted once, and again after a boot failed.
 
     The listener runs in a sandbox that cannot modify its own program files, so a runner
     update can never put a real worker, and with it a job, on this Mac. Updates arrive
@@ -578,6 +591,7 @@ class RegisteredSlot(Slot):
         self.root = os.path.realpath(os.path.join(self.base, "listener", self.tag))
         self.sockpath = os.path.join(self.statedir, self.tag + ".sock")
         self.listener = self.server = self.job = None
+        self.proven_image = None
 
     def sweep_stale_runners(self):
         pass  # the registration is permanent
@@ -598,12 +612,32 @@ class RegisteredSlot(Slot):
         self.run([self.tart, "exec", name, "/bin/zsh", "-lc", 'rm -rf "$HOME/actions-runner/_diag"'])
 
     def request_refresh(self):
-        """Refresh the golden image before the next VM, unless that was done within a day."""
+        """Make the golden image due for a refresh, unless that was done within a day."""
         try:
             if time.time() - os.path.getmtime(self.stamp()) > 86400:
                 os.remove(self.stamp())
         except FileNotFoundError:
             pass
+
+    def image_id(self):
+        """Changes whenever a slot has replaced the golden image."""
+        try:
+            with open(self.stamp()) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def prove_image(self):
+        """Boot a VM of the current image, and take the listener from it."""
+        image = self.image_id()
+        if image == self.proven_image:
+            return
+        try:
+            self.prepare_vm()
+            self.sync_listener()
+        finally:
+            super().teardown()
+        self.proven_image = image
 
     def worker_argv(self, name):
         return [self.tart, "exec", "-i", name, "/bin/zsh", "-lc", 'exec /bin/bash -c "$1"', "runner-slot", GUEST_WORKER]
@@ -614,9 +648,11 @@ class RegisteredSlot(Slot):
         """Take the listener from the untouched VM, so it always matches the worker there."""
         want = self.guest('"$HOME/actions-runner/bin/Runner.Listener" --version').stdout.strip().splitlines()[-1]
         stamp = os.path.join(self.root, "version")
+        shim = os.path.join(self.base, "bin", "worker-shim")
         try:
             with open(stamp) as f:
                 if f.read().strip() == want:
+                    shutil.copy(shim, os.path.join(self.root, "bin", "Runner.Worker"))  # it may be newer
                     return
         except OSError:
             pass
@@ -632,7 +668,7 @@ class RegisteredSlot(Slot):
             raise RuntimeError("could not copy the listener out of the VM")
         worker = os.path.join(new, "bin", "Runner.Worker")
         os.remove(worker)
-        shutil.copy(os.path.join(self.base, "bin", "worker-shim"), worker)
+        shutil.copy(shim, worker)
         os.chmod(worker, 0o755)
         shutil.rmtree(cur, ignore_errors=True)
         os.rename(os.path.join(new, "bin"), cur)
@@ -646,11 +682,8 @@ class RegisteredSlot(Slot):
     def register(self, token):
         """Register this slot with the token from GitHub's "New self-hosted runner" page."""
         self.preflight_host()
-        try:
-            self.prepare_vm()
-            self.sync_listener()
-        finally:
-            self.teardown()
+        self.refresh_golden()
+        self.prove_image()
         for f in os.listdir(self.root):
             if f.startswith((".runner", ".credentials")):
                 os.remove(os.path.join(self.root, f))
@@ -681,7 +714,7 @@ class RegisteredSlot(Slot):
                 continue
             self.log("listener: " + line.rstrip())
             if "Runner update process finished" in line:
-                self.log("GitHub asks for a newer runner, refreshing the golden image before the next VM")
+                self.log("GitHub asks for a newer runner, refreshing the golden image")
                 self.request_refresh()
 
     def stop_listener(self):
@@ -718,27 +751,35 @@ class RegisteredSlot(Slot):
             raise RuntimeError("listener exited with code %s" % code)
 
     def cycle(self):
-        self.prepare_vm()
-        self.sync_listener()
-        with open(os.path.join(self.root, ".runner"), "rb") as f:  # settings only, the credentials stay here
-            subprocess.run([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'cat > "$HOME/actions-runner/.runner"'],
-                           stdin=f, check=True, timeout=30)
+        self.refresh_golden()
+        self.prove_image()
         self.start_listener()
-        self.log("VM %s ready" % self.vm)
-        ready = time.time()
-        idle_limit = float(self.cfg.get("idle_recycle_minutes", 720)) * 60
+        self.log("waiting for a job, no VM is running")
         while not select.select([self.server], [], [], 2)[0]:
-            self.check_vm()
+            self.check_stop()
             self.check_listener()
-            if idle_limit > 0 and time.time() - ready > idle_limit:
-                self.log("no job for %.0f min, recycling the VM" % (idle_limit / 60))
+            self.check_disk()
+            if self.golden_is_stale() or self.image_id() != self.proven_image:
+                self.log("the golden image is due for a refresh or was replaced")
                 return
         self.job, _ = self.server.accept()
+        self.log("job received, booting VM %s" % self.vm)
+        try:
+            self.prepare_vm()
+            with open(os.path.join(self.root, ".runner"), "rb") as f:  # settings only, the credentials stay here
+                subprocess.run([self.tart, "exec", "-i", self.vm, "/bin/zsh", "-lc", 'cat > "$HOME/actions-runner/.runner"'],
+                               stdin=f, check=True, timeout=30)
+        except Exception:
+            self.proven_image = None
+            raise
+        if select.select([self.job], [], [], 0)[0]:  # readable means the shim is gone
+            self.log("the job ended before its VM was ready")
+            return
         self.job.sendall(json.dumps(self.worker_argv(self.vm)).encode() + b"\n")
         started = time.time()
         self.log("job started in VM %s" % self.vm)
         job_limit = float(self.cfg.get("max_job_minutes", 360)) * 60
-        while not select.select([self.job], [], [], 1)[0]:  # readable means the shim is gone
+        while not select.select([self.job], [], [], 1)[0]:
             self.check_vm()
             if job_limit > 0 and time.time() - started > job_limit:
                 self.log("job exceeded %.0f min, destroying the VM" % (job_limit / 60))

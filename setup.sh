@@ -15,7 +15,8 @@ Usage: sudo ./setup.sh (--repo OWNER/NAME | --org OWNER [--runner-group NAME]) [
                         choose another one for every further Mac
   --user NAME           non-admin account that runs everything (default ci)
   --image REF           upstream VM image (default: the macos-runner tag for this macOS)
-  --slots N             VMs to keep running, 1 or 2 (default 2; macOS allows no more)
+  --slots N             jobs to run at the same time, 1 or 2 (default 2; macOS allows
+                        no more than two VMs)
   --cpu N, --memory MB  size of each VM (default: an even share of this Mac)
   --dns IP:PORT         resolver reached through the proxy (default 1.1.1.1:53)
   --api-token           use a fine-grained token and register every VM as its own

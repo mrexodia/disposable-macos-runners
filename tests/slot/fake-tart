@@ -54,7 +54,7 @@ elif cmd == "exec":
     name, rest = args[0], args[1:]
     if not running(name): sys.exit("VM is not running")
     booted = time.time() - float(open(vmfile(name) + ".boot").read())
-    if scenario == "noboot" or booted < 1.0: sys.exit("guest agent not ready")
+    if scenario == "noboot" or os.path.exists(os.path.join(S, "noboot")) or booted < 1.0: sys.exit("guest agent not ready")
     text = " ".join(rest)
     if "run.sh --jitconfig" in text:
         assert rest[-1] == "JITCONFIG-FOR-TEST", "jit config not passed as last argument"

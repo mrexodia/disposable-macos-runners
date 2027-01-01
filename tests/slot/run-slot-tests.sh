@@ -176,13 +176,15 @@ echo "== 10. registered once: listener on the host, worker in the VM"
 setup_registered job
 check "registered with name, labels, url and no updates" 'grep -q "^configure --unattended --replace --disableupdate --url https://github.com/acme/widgets --labels self-hosted,macOS,ARM64,studio-vm --work _work --name studio-1$" state/listener.log'
 check "registration VM removed, token not logged"  '[ ! -e state/vm-ci-slot-1 ] && ! grep -rq REGTOKEN register.log base/logs base/state'
+echo "shim of an older installation" > $LISTENER/bin/Runner.Worker
 serve 40 '[ "$(grep -c "^exit 100" state/listener.log)" -ge 2 ]'
 check "two jobs succeeded"                         '[ "$(grep -c "^exit 100" state/listener.log)" -ge 2 ]'
 check "200 KB job message reached the VM intact"   '[ "$(grep "^sent" state/listener.log | head -1 | cut -d" " -f2)" = "$(grep "worker got" state/tart.log | head -1 | cut -d" " -f3)" ]'
-check "a new VM for every job"                     '[ "$(grep -c "^clone runner-golden ci-slot-1" state/tart.log)" -ge 3 ]'
+# one clone each for the registration, the check at the start, and two jobs
+check "a new VM for every job"                     '[ "$(grep -c "^clone runner-golden ci-slot-1" state/tart.log)" -ge 4 ]'
 check "one registration serves all jobs"           '[ "$(grep -c "^configure" state/listener.log)" = 1 ]'
 check "VM got the settings but no credentials"     'grep -q agentName state/guest.runner && ! grep -q SECRET-CREDENTIALS state/tart.log state/guest.runner'
-check "shim sits where the real worker was"        'cmp -s $LISTENER/bin/Runner.Worker "$ROOT/bin/worker-shim"'
+check "current shim sits where the real worker was" 'cmp -s $LISTENER/bin/Runner.Worker "$ROOT/bin/worker-shim"'
 check "GitHub API never called"                    '[ ! -s state/api.log ]'
 check "stop: clean, VM and listener gone, registration kept" '[ $rc = 0 ] && [ ! -e state/vm-ci-slot-1 ] && ! pgrep -f "Runner.Listener run" >/dev/null && [ -e $LISTENER/.credentials ]'
 
@@ -200,11 +202,11 @@ setup_registered pushed; touch -d "2 days ago" base/state/golden.stamp; serve 60
 check "refreshed between jobs, no job lost"        'grep -q "^run 2.399.0" state/listener.log && ! grep "^exit" state/listener.log | grep -qv "exit 100"'
 
 echo "== 10e. new version whose worker does not take jobs from the shim"
-setup_registered newpipe; rm base/state/golden.stamp; serve 30 'grep -q "ready" out.log'
-check "new image rejected, current one kept"       'grep -q "golden refresh failed, keeping the current image.*does not accept jobs from worker-shim" out.log && [ -e state/vm-runner-golden ] && grep -q "VM ci-slot-1 ready" out.log'
+setup_registered newpipe; rm base/state/golden.stamp; serve 30 'grep -q "waiting for a job" out.log'
+check "new image rejected, current one kept"       'grep -q "golden refresh failed, keeping the current image.*does not accept jobs from worker-shim" out.log && [ -e state/vm-runner-golden ] && grep -q "waiting for a job" out.log'
 
-setup_registered noonce; rm base/state/golden.stamp; serve 30 'grep -q "ready" out.log'
-check "same for a listener without --once"         'grep -q "golden refresh failed, keeping the current image.*has no --once option" out.log && grep -q "VM ci-slot-1 ready" out.log'
+setup_registered noonce; rm base/state/golden.stamp; serve 30 'grep -q "waiting for a job" out.log'
+check "same for a listener without --once"         'grep -q "golden refresh failed, keeping the current image.*has no --once option" out.log && grep -q "waiting for a job" out.log'
 
 echo "== 10f. listener that no longer starts the shim"
 setup_registered bypass; serve 20 'grep -q "backing off" out.log'
@@ -216,6 +218,25 @@ timeout 10 python3 $SLOT --config config.json --slot 1 > out.log 2>&1; rc=$?
 check "unregistered slot is a clear fatal error"   '[ $rc = 1 ] && grep -q "not registered, run --register first" out.log'
 timeout 30 python3 $SLOT --config config.json --build-golden > out.log 2>&1
 check "pinned version passed to the image build"   'grep -q "chars) 2.397.0$" state/tart.log'
+
+echo "== 10h. no VM without a job"
+setup_registered idle
+serve 30 'grep -q "^run" state/listener.log && sleep 3 && pgrep -f "Runner.Listener run" >/dev/null && [ ! -e state/vm-ci-slot-1 ] && ! pgrep -f "fake-tart run" >/dev/null && ! pgrep -x vmgate >/dev/null && touch state/idle-ok'
+check "listener online, no VM and no gateway"      '[ -e state/idle-ok ]'
+
+setup_registered idle; (sleep 8; touch -d "9 days ago" base/state/golden.stamp) & serve 50 'grep -q "^run 2.399.0" state/listener.log'
+check "image refreshed on time while idle"         'grep -q "^run 2.398.0" state/listener.log && grep -q "^run 2.399.0" state/listener.log'
+
+setup_registered idle; (sleep 8; echo 2.399.0 > state/runner-version; echo other > base/state/golden.stamp) & serve 50 'grep -q "^run 2.399.0" state/listener.log'
+check "follows an image the other slot replaced"   'grep -q "^run 2.399.0" state/listener.log && ! grep -q "building golden image" out.log'
+
+echo "== 10i. VM trouble once a job has arrived"
+setup_registered killed; serve 30 'grep -q "ended before its VM was ready" out.log'
+check "job that ended during the boot is no error" 'grep -q "ended before its VM was ready" out.log && ! grep -q ERROR out.log'
+
+setup_registered job '"boot_timeout_seconds": 4'
+serve 60 'grep -q "waiting for a job" out.log && touch state/noboot; [ "$(grep -c ERROR out.log)" -ge 2 ]'
+check "VM does not boot: one job fails, no more are taken" '[ "$(grep -c "^run" state/listener.log)" = 1 ] && grep -q "^exit 1" state/listener.log && ! grep -q "^exit 100" state/listener.log'
 
 echo; echo "RESULT runner-slot: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
